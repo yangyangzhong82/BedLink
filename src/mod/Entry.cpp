@@ -3,9 +3,10 @@
 #include "Config/ConfigManager.h"
 #include "I18n/I18n.h"
 #include "ll/api/mod/RegisterHelper.h"
+#include "network/NetherNetHooks.h"
 #include <filesystem>
 
-namespace my_mod {
+namespace bedlink {
 ll::io::Logger& logger = Entry::getInstance().getSelf().getLogger();
 Config&         config = ConfigManager::getInstance().get();
 
@@ -46,6 +47,7 @@ bool Entry::load() {
 
 bool Entry::enable() {
     getSelf().getLogger().debug("Enabling...");
+    network::enableNetherNetHooks();
 
     logger.info(tr("mod.enabled"));
     return true;
@@ -53,14 +55,15 @@ bool Entry::enable() {
 
 bool Entry::disable() {
     getSelf().getLogger().debug("Disabling...");
-    logger.info(tr("mod.unloaded"));
+    network::disableNetherNetHooks();
+    logger.info(tr("mod.disabled"));
     return true;
 }
 
 bool Entry::unload() {
-    getSelf().getLogger().debug("Unloading...");
-    return true;
+    logger.warn(tr("mod.restart_to_unload"));
+    return false;
 }
 
-LL_REGISTER_MOD(my_mod::Entry, my_mod::Entry::getInstance());
-} // namespace my_mod
+LL_REGISTER_MOD(bedlink::Entry, bedlink::Entry::getInstance());
+} // namespace bedlink

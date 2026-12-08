@@ -3,16 +3,34 @@
 #include "Reflectable.h"
 #include "ll/api/io/LogLevel.h"
 #include <string>
+#include <vector>
 
-namespace my_mod {
+namespace bedlink {
 
 struct Config {
     int              version                  = 1;
     ll::io::LogLevel logLevel                 = ll::io::LogLevel::Info;
     std::string      language                 = "zh_CN";
+
+    // 中心信令服务器 WebSocket 地址（ws:// 或 wss://）
+    std::string      signalingUrl             = "wss://lobby.example.com/ws";
+    // 游戏启动后自动连接中心服
+    bool             autoConnect              = true;
+    // 断线重连基础间隔（毫秒），指数退避上限 30s
+    int              reconnectBaseMs          = 2000;
+    // 大厅界面开关热键（Windows VK 码，0x77 = F8）
+    int              toggleHotkeyVk           = 0x77;
+    // 房主默认最大人数与区域标签
+    int              defaultMaxPlayers        = 8;
+    std::string      defaultRegion            = "CN";
+    // 中心服未下发 STUN 时使用的本地兜底列表
+    std::vector<std::string> fallbackStunServers = {
+        "stun:stun.miwifi.com:3478",
+        "stun:stun.cloudflare.com:3478",
+    };
 };
 
 template <>
 struct is_reflectable<Config> : std::true_type {};
 
-} // namespace my_mod
+} // namespace bedlink

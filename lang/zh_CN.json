@@ -1,7 +1,8 @@
 {
     "mod.loaded": "模组已加载",
     "mod.enabled": "模组已启用",
-    "mod.unloaded": "模组已卸载",
+    "mod.restart_to_unload": "请退出游戏后卸载 BedLink。",
+    "mod.disabled": "模组已禁用",
     "config.not_found": "配置文件未找到，正在创建新文件: {}",
     "config.load_error": "加载配置文件失败。",
     "config.parse_error": "解析配置文件失败: {}。请检查语法错误。",
@@ -14,5 +15,13 @@
     "config.save_error": "保存配置文件失败: {}",
     "i18n.loaded": "已加载语言: {}",
     "i18n.load_error": "加载语言文件失败 {}: {}",
-    "i18n.lang_not_found": "语言 {} 未找到，使用默认语言: {}"
+    "i18n.lang_not_found": "语言 {} 未找到，使用默认语言: {}",
+    "network.hooks_enabled": "NetherNet 钩子已启用",
+    "network.signal_out": "BedLink 信令发出 {} -> {}（{} 字节）",
+    "network.signal_out_failed": "BedLink 信令发送失败 {} -> {}：中心服未连接",
+    "network.signal_in": "BedLink 信令到达 {} -> {}（{} 字节）",
+    "network.signal_in_no_transport": "收到发往 {} 的信令，但没有对应的本地传输",
+    "network.signal_in_no_handler": "信令 {} -> {} 无法投递：传输尚未注册信令事件处理器",
+    "network.host_started": "本地世界开始联机托管，NetherNet ID: {}",
+    "network.host_stopped": "本地世界停止联机托管"
 }

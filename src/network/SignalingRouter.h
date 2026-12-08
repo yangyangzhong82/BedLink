@@ -1,0 +1,90 @@
+#pragma once
+
+#include "mc/deps/nether_net/INetherNetTransportInterface.h"
+#include "mc/deps/nether_net/ISignalingInterface.h"
+#include "mc/deps/nether_net/NetworkID.h"
+
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace bedlink::network {
+
+using Transport = NetherNet::INetherNetTransportInterface;
+using TransportPtr = std::unique_ptr<Transport, std::function<void(Transport*)>>;
+using SignalingPtr = std::shared_ptr<NetherNet::ISignalingInterface>;
+
+class RoutedSignaling;
+
+[[nodiscard]] std::optional<uint64_t> toP2PId(NetherNet::NetworkID const& id);
+
+struct TransportBinding {
+    TransportPtr                   transport;
+    uint64_t                       localId;
+    std::recursive_mutex           mutex;
+    std::weak_ptr<RoutedSignaling> channel;
+    bool                           nativeConfigured = false;
+
+    SignalingPtr wrap(SignalingPtr const& native);
+};
+
+class SignalingRouter {
+public:
+    using OutboundSink = std::function<bool(uint64_t from, uint64_t to, std::string const& data)>;
+    static SignalingRouter& getInstance();
+
+    void setOutboundSink(OutboundSink sink);
+    // localId 是本次房间使用的本地 P2P ID。
+    void authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl);
+    void revokeGuest(uint64_t localId, uint64_t guestId);
+    void setJoinTarget(uint64_t localId, uint64_t hostId);
+    void clearJoinTarget();
+    void clearRoutes();
+    void reset();
+
+    [[nodiscard]] bool isBedLinkPeer(uint64_t localId, uint64_t remoteId) const;
+    bool sendOutbound(uint64_t from, uint64_t to, std::string const& data);
+    bool deliver(uint64_t from, uint64_t to, std::string const& data, std::string const& messageId);
+
+    TransportPtr trackTransport(TransportPtr transport, uint64_t localId);
+    std::shared_ptr<TransportBinding> findTransport(Transport* transport);
+
+private:
+    using Route = std::pair<uint64_t, uint64_t>;
+    std::shared_ptr<TransportBinding> findLocalTransport(uint64_t localId);
+    std::vector<std::shared_ptr<TransportBinding>> liveBindings();
+    void updateFallback(std::shared_ptr<TransportBinding> const& binding);
+
+    mutable std::shared_mutex                               mRouteMutex;
+    std::map<Route, std::chrono::steady_clock::time_point>   mAuthorizedGuests;
+    std::optional<Route>                                    mJoinTarget;
+    std::mutex                                              mSinkMutex;
+    OutboundSink                                            mOutboundSink;
+    std::mutex                                              mBindingMutex;
+    std::unordered_map<Transport*, std::weak_ptr<TransportBinding>> mBindings;
+};
+
+class RoutedSignaling final : public NetherNet::ISignalingInterface {
+public:
+    RoutedSignaling(uint64_t localId, SignalingPtr native);
+
+    Bedrock::Threading::Async<NetherNet::ESessionError>
+    SendSignal(NetherNet::NetworkID from, NetherNet::NetworkID to, std::string const& signal) override;
+    Bedrock::PubSub::Subscription RegisterEventHandler(NetherNet::ISignalingEventHandler* handler) override;
+
+    bool dispatch(uint64_t from, std::string const& data, std::string const& messageId);
+    SignalingPtr const& native() const { return mNative; }
+
+private:
+    uint64_t                           mLocalId;
+    SignalingPtr                       mNative;
+    NetherNet::ISignalingEventHandler* mHandler = nullptr;
+};
+
+} // namespace bedlink::network

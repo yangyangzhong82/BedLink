@@ -9,7 +9,7 @@ add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 if is_config("target_type", "server") then
     add_requires("levilamina", {configs = {target_type = "server"}})
 else
-    add_requires("levilamina", {configs = {target_type = "client"}})
+    add_requires("levilamina 26.60.14", {configs = {target_type = "client"}})
 end
 
 add_requires("levibuildscript")
@@ -18,13 +18,14 @@ if not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
+-- BedLink 仅支持客户端，默认 client；保留 server 选项仅用于对照头文件。
 option("target_type")
-    set_default("server")
+    set_default("client")
     set_showmenu(true)
     set_values("server", "client")
 option_end()
 
-target("my-mod") 
+target("BedLink")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker")
     if is_plat("windows") then
@@ -45,6 +46,8 @@ target("my-mod")
             {tools = {"clang_cl"}}
         )
         set_toolchains("clang-cl")
+        -- winhttp: 中心信令服 WSS 客户端；d3d11/d3d12/dxgi: Phase 2 大厅 Overlay 渲染
+        add_syslinks("winhttp", "d3d11", "d3d12", "dxgi")
     end
     add_packages("levilamina")
 

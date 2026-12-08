@@ -1,51 +1,17 @@
 {
   "format_version": 3,
   "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
-  "tooth": "github.com/LiteLDev/levilamina-mod-template",
+  "tooth": "github.com/yangyangzhong82/BedLink",
   "version": "0.0.0",
   "info": {
-    "name": "My Mod",
-    "description": "Description of my mod",
-    "tags": ["platform:levilamina", "type:mod"],
-    "avatar_url": "https://example.com/my-mod/avatar.png"
+    "name": "BedLink",
+    "description": "Multiplayer lobby for Minecraft Bedrock: publish and join worlds over NetherNet without Xbox friends or port forwarding.",
+    "tags": ["platform:levilamina", "type:mod", "client"],
+    "avatar_url": ""
   },
   "variants": [
     {
       "label": "",
-      "platform": "win-x64",
-      "dependencies": {
-        "github.com/LiteLDev/LeviLamina": "26.60.*"
-      },
-      "assets": [
-        {
-          "type": "zip",
-          "urls": [
-            "https://{{tooth}}/releases/download/v{{version}}/levilamina-mod-template-server-windows-x64.zip"
-          ],
-          "placements": [
-            {
-              "type": "dir",
-              "src": "my-mod/",
-              "dest": "mods/my-mod/"
-            }
-          ]
-        }
-      ],
-      "preserve_files": [],
-      "remove_files": [],
-      "scripts": {
-        "pre_install": [],
-        "install": [],
-        "post_install": [],
-        "pre_pack": [],
-        "post_pack": [],
-        "pre_uninstall": [],
-        "uninstall": [],
-        "post_uninstall": []
-      }
-    },
-    {
-      "label": "client",
       "platform": "win-x64",
       "dependencies": {
         "github.com/LiteLDev/LeviLamina#client": "26.60.*"
@@ -54,18 +20,18 @@
         {
           "type": "zip",
           "urls": [
-            "https://{{tooth}}/releases/download/v{{version}}/levilamina-mod-template-client-windows-x64.zip"
+            "https://{{tooth}}/releases/download/v{{version}}/BedLink-client-windows-x64.zip"
           ],
           "placements": [
             {
               "type": "dir",
-              "src": "my-mod/",
-              "dest": "mods/my-mod/"
+              "src": "BedLink/",
+              "dest": "mods/BedLink/"
             }
           ]
         }
       ],
-      "preserve_files": [],
+      "preserve_files": ["mods/BedLink/config/config.jsonc"],
       "remove_files": [],
       "scripts": {
         "pre_install": [],

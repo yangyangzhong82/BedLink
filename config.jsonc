@@ -6,5 +6,29 @@
     "logLevel": "Info",
 
     // 界面及日志语言，对应 lang 目录中的语言文件名（不含扩展名）。
-    "language": "zh_CN"
+    "language": "zh_CN",
+
+    // 中心信令服务器 WebSocket 地址（支持 ws:// 或 wss://）。
+    "signalingUrl": "wss://lobby.example.com/ws",
+
+    // 是否在游戏启动后自动连接中心服。
+    "autoConnect": true,
+
+    // 断线自动重连基础间隔（毫秒，采用指数退避，上限 30s）。
+    "reconnectBaseMs": 2000,
+
+    // 打开/关闭大厅界面热键（Windows VK 码，默认 119 = 0x77 = F8）。
+    "toggleHotkeyVk": 119,
+
+    // 房主默认最大人数。
+    "defaultMaxPlayers": 8,
+
+    // 房主默认区域标签。
+    "defaultRegion": "CN",
+
+    // 本地兜底 STUN 列表（中心服未下发时使用）。
+    "fallbackStunServers": [
+        "stun:stun.miwifi.com:3478",
+        "stun:stun.cloudflare.com:3478"
+    ]
 }

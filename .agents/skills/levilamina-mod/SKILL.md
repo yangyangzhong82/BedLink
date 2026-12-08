@@ -42,7 +42,7 @@ LL 和 MC 的 API 变动频繁，记忆中的签名大概率过时。**任何 `l
 ## 模板约定
 
 - 入口 `src/mod/Entry.cpp`：`load` 读语言和配置；`enable` 注册命令/事件/Hook；`disable` 反注册；`unload` 清理。
-- 全局 `logger`、`config`、`tr()` 通过 `src/mod/Global.h` 引入；代码放在 `namespace my_mod`。
+- 全局 `logger`、`config`、`tr()` 通过 `src/mod/Global.h` 引入；代码放在 `namespace bedlink`。
 - 新增 `.cpp` 放 `src/` 下即可，`xmake.lua` 已通配。平台专属代码用 `LL_PLAT_S` / `LL_PLAT_C` 区分。
 - 风格遵循 `.clang-format`、`.clang-tidy`：成员 `mXxx`，类型 PascalCase，函数 camelCase；注释用中文。
 

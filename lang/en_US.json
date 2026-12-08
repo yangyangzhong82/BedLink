@@ -1,7 +1,8 @@
 {
     "mod.loaded": "Mod loaded",
     "mod.enabled": "Mod enabled",
-    "mod.unloaded": "Mod unloaded",
+    "mod.restart_to_unload": "Exit the game to unload BedLink.",
+    "mod.disabled": "Mod disabled",
     "config.not_found": "Config file not found, creating a new one at: {}",
     "config.load_error": "Failed to load config file.",
     "config.parse_error": "Failed to parse config file: {}. Please check for syntax errors.",
@@ -14,5 +15,13 @@
     "config.save_error": "Failed to save config file: {}",
     "i18n.loaded": "Loaded language: {}",
     "i18n.load_error": "Failed to load language file {}: {}",
-    "i18n.lang_not_found": "Language {} not found, using default: {}"
+    "i18n.lang_not_found": "Language {} not found, using default: {}",
+    "network.hooks_enabled": "NetherNet hooks enabled",
+    "network.signal_out": "BedLink signal sent {} -> {} ({} bytes)",
+    "network.signal_out_failed": "Failed to send BedLink signal {} -> {}: lobby server not connected",
+    "network.signal_in": "BedLink signal received {} -> {} ({} bytes)",
+    "network.signal_in_no_transport": "Received signal for {}, but no matching local transport",
+    "network.signal_in_no_handler": "Cannot deliver signal {} -> {}: transport has no signaling event handler",
+    "network.host_started": "Local world started hosting, NetherNet ID: {}",
+    "network.host_stopped": "Local world stopped hosting"
 }
