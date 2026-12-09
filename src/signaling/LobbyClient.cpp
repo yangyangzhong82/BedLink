@@ -57,7 +57,7 @@ struct WorldJoin {
         NetherNet::NetworkID address;
         address.emplace<NetherNet::P2P::NetworkID>(NetherNet::P2P::NetworkID{hostId});
         client.getMinecraftGame_DEPRECATED().joinRemoteServerWithAddress(
-            Social::GameConnectionInfo(Social::ConnectionType::WebSocketsWebRTCSignaling, address),
+            Social::GameConnectionInfo(Social::ConnectionType::WebSocketsWebRTCJsonRpcSignaling, address),
             roomName, worldName, NetworkType::External, cancelled, PlayerJoinWorldContext{}
         );
     }
@@ -154,8 +154,12 @@ struct Lobby {
             auto code = p.at("code").get<std::string>();
             if (!ready) throw std::runtime_error(tr("lobby.handshake_rejected", code));
             logger.warn(tr("lobby.error", code));
-            serverError = tr("lobby.error", code);
-            if (req == "bind_guest" && joinCancelled) *joinCancelled = true;
+            if (req == "bind_guest" && joinCancelled) {
+                serverError = code == "UNKNOWN_TYPE" ? std::string(tr("lobby.update_server")) : tr("lobby.error", code);
+                *joinCancelled = true;
+            } else if (!joinCancelled || !*joinCancelled) {
+                serverError = tr("lobby.error", code);
+            }
             if (req == pending) {
                 pending.clear();
                 requestedRoom.clear();
@@ -329,6 +333,7 @@ void tickLobby(ClientInstance& client) {
                 return;
             }
             lock.unlock();
+            logger.info(tr("lobby.join_world", join->worldName, join->hostId));
             join->start(client);
         }
     } catch (winrt::hresult_error const& error) {

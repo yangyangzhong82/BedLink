@@ -50,6 +50,8 @@
     "lobby.retry": "连接大厅服务器 {} 失败：{}，{} 毫秒后重试",
     "lobby.error": "大厅请求失败：{}",
     "lobby.room": "已进入大厅房间 {}",
+    "lobby.join_world": "正在连接世界“{}”，房主 NetherNet ID 为 {}。",
+    "lobby.update_server": "大厅服务端版本过旧，无法绑定游戏连接。请管理员更新 bedlink-server 后重试。",
     "lobby.count": "大厅房间数：{}",
     "lobby.room_state": "当前房间状态不支持此操作，请先完成上一请求或退出房间。",
     "lobby.room_name_required": "请填写房间名称。",

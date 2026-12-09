@@ -50,6 +50,8 @@
     "lobby.retry": "Could not connect to lobby server {}: {}. Retrying in {} ms",
     "lobby.error": "Lobby request failed: {}",
     "lobby.room": "Entered lobby room {}",
+    "lobby.join_world": "Connecting to world “{}” using host NetherNet ID {}.",
+    "lobby.update_server": "This lobby server cannot bind the game connection. Ask the administrator to update bedlink-server and try again.",
     "lobby.count": "Lobby rooms: {}",
     "lobby.room_state": "Finish the pending request or leave the current room first.",
     "lobby.room_name_required": "Enter a room name.",
