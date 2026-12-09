@@ -4,6 +4,9 @@
 #include "I18n/I18n.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "network/NetherNetHooks.h"
+#include "signaling/LobbyClient.h"
+#include "ui/LobbySettings.h"
+#include "ui/LobbyPage.h"
 #include <filesystem>
 
 namespace bedlink {
@@ -48,6 +51,9 @@ bool Entry::load() {
 bool Entry::enable() {
     getSelf().getLogger().debug("Enabling...");
     network::enableNetherNetHooks();
+    signaling::enableLobby();
+    ui::enableLobbySettings();
+    ui::enableLobbyPage();
 
     logger.info(tr("mod.enabled"));
     return true;
@@ -55,6 +61,9 @@ bool Entry::enable() {
 
 bool Entry::disable() {
     getSelf().getLogger().debug("Disabling...");
+    ui::disableLobbySettings();
+    ui::disableLobbyPage();
+    signaling::disableLobby();
     network::disableNetherNetHooks();
     logger.info(tr("mod.disabled"));
     return true;

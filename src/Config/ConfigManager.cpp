@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <rapidjson/reader.h>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -272,10 +273,10 @@ bool ConfigManager::load(const std::filesystem::path& path) {
     return true;
 }
 
-bool ConfigManager::save() {
+namespace {
+bool writeConfig(std::filesystem::path const& path, std::string const& content) {
     try {
-        const std::string content = nlohmann::json(*mConfig).dump(4);
-        auto              tempPath = mConfigPath;
+        auto tempPath = path;
         tempPath += ".tmp";
 
         std::ofstream file;
@@ -285,7 +286,7 @@ bool ConfigManager::save() {
         file.close();
 
         // 临时文件写入成功后再替换原配置，支持覆盖已有文件。
-        if (!MoveFileExW(tempPath.c_str(), mConfigPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "replace config");
         }
     } catch (const std::exception& e) {
@@ -295,6 +296,89 @@ bool ConfigManager::save() {
     return true;
 }
 
+// 在副本上原位解析以取得值的原始字节范围，写回时保留注释和其他字段。
+// 让 SAX 回调读取同一个流的位置，而非 RapidJSON 对内置字符串流使用的局部副本。
+struct SettingsStream : rapidjson::InsituStringStream {
+    using rapidjson::InsituStringStream::GenericInsituStringStream;
+};
+struct LobbyFields : rapidjson::BaseReaderHandler<rapidjson::UTF8<>, LobbyFields> {
+    struct Edit { size_t start, end; bool isUrl; };
+    rapidjson::InsituStringStream& stream;
+    char const* begin;
+    int depth = 0;
+    bool hasMembers = false, foundUrl = false, foundAuto = false;
+    std::string_view key;
+    std::vector<Edit> edits;
+
+    LobbyFields(rapidjson::InsituStringStream& input, char const* text) : stream(input), begin(text) {}
+    bool StartObject() { ++depth; return true; }
+    bool EndObject(rapidjson::SizeType) { --depth; return true; }
+    bool StartArray() { ++depth; return true; }
+    bool EndArray(rapidjson::SizeType) { --depth; return true; }
+    bool Key(char const* name, rapidjson::SizeType length, bool) {
+        if (depth == 1) {
+            key = {name, length};
+            hasMembers = true;
+        }
+        return true;
+    }
+    bool String(char const* value, rapidjson::SizeType, bool) {
+        if (depth == 1 && key == "signalingUrl") {
+            edits.push_back({static_cast<size_t>(value - begin - 1), stream.Tell(), true});
+            foundUrl = true;
+        }
+        return true;
+    }
+    bool Bool(bool value) {
+        if (depth == 1 && key == "autoConnect") {
+            edits.push_back({stream.Tell() - (value ? 4u : 5u), stream.Tell(), false});
+            foundAuto = true;
+        }
+        return true;
+    }
+};
+} // namespace
+
+bool ConfigManager::save() {
+    try {
+        return writeConfig(mConfigPath, nlohmann::json(*mConfig).dump(4));
+    } catch (std::exception const& error) {
+        logger.error(tr("config.save_error", error.what()));
+        return false;
+    }
+}
+
+bool ConfigManager::saveLobbySettings(std::string const& url, bool autoConnect) {
+    std::ifstream in(mConfigPath, std::ios::binary);
+    if (!in) return false;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    auto range = findRootObjectRange(content);
+    if (!range) return false;
+    auto parsed = content;
+    const size_t bom = content.starts_with("\xEF\xBB\xBF") ? 3 : 0;
+    SettingsStream stream(parsed.data() + bom);
+    LobbyFields fields(stream, parsed.data() + bom);
+    rapidjson::Reader reader;
+    if (!reader.Parse<rapidjson::kParseInsituFlag | rapidjson::kParseCommentsFlag>(stream, fields)) return false;
+
+    auto encodedUrl = nlohmann::json(url).dump();
+    std::string encodedAuto = autoConnect ? "true" : "false";
+    std::string missing;
+    if (!fields.foundUrl) missing += "\"signalingUrl\": " + encodedUrl;
+    if (!fields.foundAuto) {
+        if (!missing.empty()) missing += ", ";
+        missing += "\"autoConnect\": " + encodedAuto;
+    }
+    if (!missing.empty()) content.insert(range->closeBrace, (fields.hasMembers ? ", " : "") + missing);
+    for (auto it = fields.edits.rbegin(); it != fields.edits.rend(); ++it) {
+        content.replace(bom + it->start, it->end - it->start, it->isUrl ? encodedUrl : encodedAuto);
+    }
+    if (!writeConfig(mConfigPath, content)) return false;
+    mConfig->signalingUrl = url;
+    mConfig->autoConnect = autoConnect;
+    return true;
+}
 
 Config& ConfigManager::get() { return *mConfig; }
 

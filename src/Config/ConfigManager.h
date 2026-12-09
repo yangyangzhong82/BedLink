@@ -12,6 +12,7 @@ public:
     static ConfigManager& getInstance();
     bool                  load(const std::filesystem::path& path);
     bool                  save();
+    bool                  saveLobbySettings(std::string const& url, bool autoConnect);
     Config&               get();
     const Config&         get() const;
 

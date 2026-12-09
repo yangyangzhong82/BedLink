@@ -135,7 +135,7 @@ LeviLamina 提供的 `ll::ui::CustomForm` 与 `ll::ui::ScreenSession` 强依赖 
 ### 4.1 工程构建改造（已完成）
 
 - [xmake.lua](../xmake.lua)：目标名 `BedLink`，`target_type` 默认 `client`（定义 `LL_PLAT_C`）；客户端依赖固定为 `add_requires("levilamina 26.60.14", {configs = {target_type = "client"}})`。
-- 链接 Windows 系统库：`winhttp`（原生 WSS 客户端，无需引入 OpenSSL/Boost.Beast 重依赖）、`d3d12` / `d3d11` / `dxgi`（Phase 2 Overlay 渲染）。
+- 链接 Windows 系统库：`windowsapp`（原生异步 WebSocket 客户端）、`d3d12` / `d3d11` / `dxgi`（Phase 2 Overlay 渲染）。
 - C++ 命名空间统一为 `bedlink`，网络层位于 `bedlink::network`。
 - `tooth.json` 仅保留客户端变体（`label: ""`，依赖 `github.com/LiteLDev/LeviLamina#client`），资产为 `BedLink-client-windows-x64.zip`，安装到 `mods/BedLink/`；CI 构建矩阵仅保留 `client`。
 - 复用当前 xmake 已引入的 `nlohmann_json`、`fmt`、`concurrentqueue`（无锁跨线程队列）与工程内置的 `Reflectable` 配置系统、`I18n` 多语言系统。
@@ -266,7 +266,7 @@ class RoutedSignaling final : public NetherNet::ISignalingInterface {
 
 ### 4.5 客机一键入房链路 (`WorldJoiner`)
 
-客机收到 `room.join_approved` 后，不能在 WinHTTP I/O 线程直接操作游戏引擎，必须经 `ll::thread::ClientThreadExecutor::getDefault().execute(...)` 切回客户端主线程：
+客机的 `LobbyClient` 在客户端线程处理 `room.join_approved`，后续的游戏入房调用也应在此线程执行：
 
 0. **先设置路由**：在切线程前调用 `SignalingRouter::setJoinTarget(hostNetherNetId)`，并（Phase 3）准备 TURN 配置。这样客机 Transport 在 `$createTransport` 时即可按需完成离线信令注入，且 `$OnSessionResponse` 能识别目标房主。
 1. 通过 `ll::service::bedrock::getClientInstance()`（`ll/api/service/TargetedBedrock.h`，返回 `optional_ref<ClientInstance>`）获取 `ClientInstance`。若为空或玩家已在另一存档中，给出状态提示（或先退出当前世界）。
@@ -290,11 +290,11 @@ class RoutedSignaling final : public NetherNet::ISignalingInterface {
 
 | 线程 | 负责模块 | 跨线程通信方式 |
 | :--- | :--- | :--- |
-| WinHTTP I/O 线程 | `WsClient` 建连、收发帧、心跳、指数退避重连 | 收包解析后推入 `moodycamel::ConcurrentQueue` / 回调加锁状态快照 |
+| Windows 异步 WebSocket | `WsClient` 建连、收发帧 | 收包回调将文本帧放入队列；客户端线程处理心跳与指数退避重连 |
 | 客户端主线程 | `WorldJoiner` 入房、读取 `ClientInstance`、订阅客户端事件 | `ClientThreadExecutor::getDefault().execute(...)` |
 | 渲染线程 (`Present`) | ImGui Overlay 绘制 | 仅读取只读房间快照（双缓冲或轻量 `std::mutex` 拷贝），UI 按钮操作投递至 `LobbyClient` 任务队列 |
 | NetherNet 内部线程 | `RoutedSignaling::SendSignal`、`OnSessionRequested`、`OnSessionResponse` | 只访问带 `std::shared_mutex` 保护的路由/白名单表；出站回调仅把帧投入 `WsClient` 发送队列，严禁阻塞 I/O |
-| WinHTTP I/O 线程（回注） | `SignalingRouter::deliver` → `OnSignalingEvent` | 持 `RoutedSignaling::mHandlerMutex`（递归锁）回调；与 Transport 析构前的 `detach()` 互斥 |
+| 客户端线程（回注） | `SignalingRouter::deliver` → `OnSignalingEvent` | 回调期间保留对应 Transport 句柄并持有绑定锁 |
 
 锁清单（`SignalingRouter`）：
 
@@ -400,6 +400,9 @@ type Room struct {
 | C → S | `room.leave` | `roomId` | 客机退房或取消加入，服务端撤销该客机信令授权 |
 | C → S | `signal.send` | `roomId`, `from`, `to`, `messageId`, `data` | 发送 NetherNet 原始信令字符串（SDP Offer/Answer、ICE Candidate 等） |
 | S → C | `signal.deliver` | `roomId`, `from`, `to`, `messageId`, `data` | 服务端鉴权后投递给对端客户端 |
+| S → C | `signal.sent` | `roomId`, `messageId` | 带 `reqId` 的信令请求已进入对端发送队列 |
+| S → C | `room.closed` / `room.left` | `roomId` | 确认房主关房或客机退房 |
+| S → Host | `room.peer_left` | `roomId`, `guestNetherNetId` | 客机退房或断线，房主应撤销其信令路由 |
 
 #### 标准错误码
 
@@ -451,8 +454,7 @@ BedLink/
 │   ├── Config/                      # Reflectable JSONC 配置管理（复用现有实现）
 │   ├── I18n/                        # 多语言支持（复用现有实现）
 │   ├── signaling/
-│   │   ├── WsClient.h / .cpp        # WinHTTP WSS 客户端（独立线程 + 心跳 + 自动重连）
-│   │   ├── Protocol.h / .cpp        # JSON 协议结构体与序列化（nlohmann_json）
+│   │   ├── WsClient.h / .cpp        # Windows 异步 WebSocket 收发队列
 │   │   └── LobbyClient.h / .cpp     # 中心服会话状态机、房间快照、开房/入房编排
 │   ├── network/
 │   │   ├── AsyncUtil.h / .cpp       # 完成态 Async<T> 与 AsyncBase 链接补丁        [已实现]
@@ -493,7 +495,7 @@ BedLink/
 | 6 | 信令包装对原生联机的影响 | 待实测 | `$SetSignalingInterface` 会包装所有 Transport 的原生信令。需验证 Xbox 好友联机、Realms 未受影响：未命中路由时完全透传，且 `RegisterEventHandler` 返回原生订阅。 |
 | 7 | 断言放行后的登录握手 | 待实测 | `$OnSessionRequested` / `$OnSessionResponse` 直接返回 `true` 时跳过了原函数逻辑。需确认后续 Login / StartGame 是否依赖原函数保存的身份断言数据；如有依赖，改为先调用 `origin` 再覆盖结果。 |
 | 8 | 离线注入覆盖原生通道 | 待实测 | 离线注入只在“未观察到 `SetSignalingInterface` 调用”时触发。若游戏在 Transport 构造时以其他途径设置了原生通道，注入会将其覆盖。需通过日志 `network.signaling_fallback` 观察触发频率。 |
-| 9 | `deliver` 线程语义 | 待实测 | 回注在 WinHTTP I/O 线程直接调用 `OnSignalingEvent`。需确认该函数内部会投递到 RTC 线程；若要求特定线程，改为经 Transport 的执行队列投递。 |
+| 9 | `deliver` 线程语义 | 待实测 | 客户端线程调用 `OnSignalingEvent`，需在实机确认 NetherNet 正常消费回注的事件。 |
 | 10 | 模组卸载后的残留代码 | 已知限制 | 包装 deleter 与 `RoutedSignaling` 由游戏对象持有。模组卸载后这些代码地址会失效，因此 BedLink 不支持运行时热卸载，仅在游戏退出时卸载。 |
 
 ---
@@ -504,9 +506,9 @@ BedLink/
 - [x] 改造 `xmake.lua` 为 `BedLink` 客户端目标（LeviLamina 26.60.14 client）并验证 `xmake build` 通过。
 - [x] 新增客户端配置项（§4.2）与 `network.*` 多语言文案。
 - [x] 实现 `SignalingRouter`（含 `RoutedSignaling`、离线注入、回注）与 `NetherNetHooks`（6 个 Hook），编译链接通过。
-- [ ] 实现客户端 `WsClient`（WinHTTP WebSocket）、`Protocol`（§5.3 消息结构）、`LobbyClient`（接入 `setOutboundSink` / `deliver` / 路由表 / `getHostingNetworkId`）。
+- [x] 实现客户端 `WsClient`（Windows 异步 `MessageWebSocket`）和 `LobbyClient`（§5.3 JSON 信封、握手与重连、房间同步和授权、出入站信令）。网络回调仅收帧入队，大厅状态和信令回注由客户端线程处理。
 - [ ] 实现 `WorldJoiner`（§4.5）。
-- [ ] 实现 Go 中心信令服基础版（`hello`、无密码建房/列表/入房、信令透传、公共 STUN 配置）。
+- [x] 实现 Go 中心信令服基础版（`hello`、无密码建房/列表/入房、信令透传、公共 STUN 配置）。
 - [ ] 暂用轻量调试触发方式（客户端命令或快捷键 + 日志）完成两台不同网络客户端的跨公网建连与进服验证，并逐项回填 §7 核验结果。
 
 ### Phase 2：游戏内大厅 Overlay 与完整房间管理

@@ -46,8 +46,8 @@ target("BedLink")
             {tools = {"clang_cl"}}
         )
         set_toolchains("clang-cl")
-        -- winhttp: 中心信令服 WSS 客户端；d3d11/d3d12/dxgi: Phase 2 大厅 Overlay 渲染
-        add_syslinks("winhttp", "d3d11", "d3d12", "dxgi")
+        -- windowsapp: Windows 异步 WebSocket；d3d11/d3d12/dxgi: Phase 2 大厅 Overlay 渲染
+        add_syslinks("windowsapp", "user32", "d3d11", "d3d12", "dxgi")
     end
     add_packages("levilamina")
 
@@ -56,6 +56,7 @@ target("BedLink")
     set_symbols("debug")
     add_headerfiles("src/**.h")
     add_files("src/**.cpp")
+    add_files("src/ui/LobbySettings.rc")
     add_includedirs("src")
     if is_config("target_type", "server") then
         add_defines("LL_PLAT_S")

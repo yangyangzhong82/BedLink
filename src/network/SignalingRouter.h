@@ -54,6 +54,7 @@ public:
 
     TransportPtr trackTransport(TransportPtr transport, uint64_t localId);
     std::shared_ptr<TransportBinding> findTransport(Transport* transport);
+    [[nodiscard]] std::optional<uint64_t> uniqueLocalId();
 
 private:
     using Route = std::pair<uint64_t, uint64_t>;

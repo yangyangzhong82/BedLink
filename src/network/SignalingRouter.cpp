@@ -236,6 +236,15 @@ std::vector<std::shared_ptr<TransportBinding>> SignalingRouter::liveBindings() {
     return result;
 }
 
+std::optional<uint64_t> SignalingRouter::uniqueLocalId() {
+    std::optional<uint64_t> id;
+    for (auto const& binding : liveBindings()) {
+        if (id && *id != binding->localId) return std::nullopt;
+        id = binding->localId;
+    }
+    return id;
+}
+
 void SignalingRouter::updateFallback(std::shared_ptr<TransportBinding> const& binding) {
     if (!binding) {
         return;
