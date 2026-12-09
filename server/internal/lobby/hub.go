@@ -187,6 +187,8 @@ func (h *Hub) handle(c *client, req request) {
 		h.create(c, req)
 	case "room.join_request":
 		h.join(c, req)
+	case "room.bind_guest":
+		h.bindGuest(c, req)
 	case "room.close", "room.leave":
 		h.exitRoom(c, req)
 	case "signal.send":

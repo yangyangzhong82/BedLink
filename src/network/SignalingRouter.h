@@ -43,7 +43,9 @@ public:
     // localId 是本次房间使用的本地 P2P ID。
     void authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl);
     void revokeGuest(uint64_t localId, uint64_t guestId);
-    void setJoinTarget(uint64_t localId, uint64_t hostId);
+    using BindGuest = std::function<bool(uint64_t)>;
+    void setJoinTarget(uint64_t localId, uint64_t hostId, BindGuest bind);
+    bool bindGuestTransport(uint64_t localId, uint64_t hostId);
     void clearJoinTarget();
     void clearRoutes();
     void reset();
@@ -65,6 +67,7 @@ private:
     mutable std::shared_mutex                               mRouteMutex;
     std::map<Route, std::chrono::steady_clock::time_point>   mAuthorizedGuests;
     std::optional<Route>                                    mJoinTarget;
+    BindGuest                                               mBindGuest;
     std::mutex                                              mSinkMutex;
     OutboundSink                                            mOutboundSink;
     std::mutex                                              mBindingMutex;

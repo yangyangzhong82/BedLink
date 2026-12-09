@@ -6,6 +6,8 @@
 #include "ll/api/memory/Hook.h"
 
 #include "mc/deps/nether_net/SimpleNetworkInterfaceImpl.h"
+#include "mc/network/ClientNetherNetConnector.h"
+#include "mc/network/GameConnectionInfo.h"
 #include "mc/network/NetherNetTransportFactory.h"
 #include "mc/network/ServerNetherNetConnector.h"
 
@@ -89,8 +91,24 @@ LL_TYPE_INSTANCE_HOOK(
     origin();
 }
 
-using NetherNetHookRegistrar =
-    ll::memory::HookRegistrar<CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook>;
+LL_TYPE_INSTANCE_HOOK(
+    GuestConnectHook,
+    ll::memory::HookPriority::Normal,
+    ClientNetherNetConnector,
+    &ClientNetherNetConnector::$connect,
+    bool,
+    Social::GameConnectionInfo const& primary,
+    Social::GameConnectionInfo const& backup,
+    std::shared_ptr<NetherNet::IIdentityAssertionGenerator> identity
+) {
+    auto host  = toP2PId(primary.mNetherNetId.get());
+    auto local = toP2PId(this->mNetworkID.get());
+    if (host && local && !SignalingRouter::getInstance().bindGuestTransport(*local, *host)) return false;
+    return origin(primary, backup, std::move(identity));
+}
+
+using NetherNetHookRegistrar = ll::memory::HookRegistrar<
+    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook>;
 
 } // namespace
 

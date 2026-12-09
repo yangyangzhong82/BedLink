@@ -53,6 +53,7 @@
     "lobby.count": "大厅房间数：{}",
     "lobby.room_state": "当前房间状态不支持此操作，请先完成上一请求或退出房间。",
     "lobby.room_name_required": "请填写房间名称。",
+    "lobby.join_from_menu": "请返回主菜单后再加入大厅房间。",
     "lobby.need_transport": "游戏的 NetherNet ID 尚未就绪。建房需要先开启本地世界的多人联机。",
     "lobby.requested": "已发送大厅请求，结果见 BedLink 日志。",
     "mod.loaded": "模组已加载",

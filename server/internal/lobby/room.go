@@ -169,6 +169,43 @@ func (h *Hub) join(c *client, req request) {
 	}
 }
 
+// A guest can enter the lobby before Minecraft assigns its transport ID.
+// Move its existing grant on the same socket, keeping the reserved seat.
+func (h *Hub) bindGuest(c *client, req request) {
+	var p struct {
+		RoomID string `json:"roomId"`
+		ID     uint64 `json:"guestNetherNetId"`
+	}
+	if !decode(c, req, &p) {
+		return
+	}
+	r := c.room
+	if r == nil || r.info.ID != p.RoomID || r.host == c || p.ID == 0 {
+		c.fail(req.ReqID, "INVALID_REQUEST", "Expected an active guest and a nonzero transport ID")
+		return
+	}
+	remaining := time.Until(r.guests[c])
+	if remaining <= 0 {
+		c.fail(req.ReqID, "SIGNAL_UNAUTHORIZED", "Room signaling grant expired")
+		return
+	}
+	if other := h.peers[p.ID]; other != nil && other != c {
+		c.fail(req.ReqID, "ID_IN_USE", "Network ID already connected")
+		return
+	}
+	if p.ID != c.NetworkID {
+		r.host.send("room.peer_left", "", fields{"roomId": p.RoomID, "guestNetherNetId": c.NetworkID})
+		delete(h.peers, c.NetworkID)
+		c.NetworkID = p.ID
+		h.peers[p.ID] = c
+		r.host.send("room.peer_authorized", "", fields{
+			"roomId": p.RoomID, "guestNetherNetId": p.ID, "guestName": c.Name, "iceServers": h.ice,
+			"ttlSec": int((remaining + time.Second - 1) / time.Second),
+		})
+	}
+	c.send("room.guest_bound", req.ReqID, fields{"roomId": p.RoomID, "guestNetherNetId": p.ID})
+}
+
 func (h *Hub) exitRoom(c *client, req request) {
 	var p struct {
 		RoomID string `json:"roomId"`

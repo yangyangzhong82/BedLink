@@ -106,11 +106,12 @@ void SignalingRouter::revokeGuest(uint64_t localId, uint64_t guestId) {
     updateFallback(findLocalTransport(localId));
 }
 
-void SignalingRouter::setJoinTarget(uint64_t localId, uint64_t hostId) {
+void SignalingRouter::setJoinTarget(uint64_t localId, uint64_t hostId, BindGuest bind) {
     std::optional<Route> previous;
     {
         std::unique_lock lock(mRouteMutex);
         previous = std::exchange(mJoinTarget, Route{localId, hostId});
+        mBindGuest = std::move(bind);
     }
     if (previous && previous->first != localId) {
         updateFallback(findLocalTransport(previous->first));
@@ -118,11 +119,27 @@ void SignalingRouter::setJoinTarget(uint64_t localId, uint64_t hostId) {
     updateFallback(findLocalTransport(localId));
 }
 
+bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId) {
+    uint64_t previous;
+    {
+        std::unique_lock lock(mRouteMutex);
+        if (!mJoinTarget || mJoinTarget->second != hostId) return true;
+        previous = mJoinTarget->first;
+        // 同一 WebSocket 上，先排队更新授权，再允许原版发出首条信令。
+        if (previous != localId && !mBindGuest(localId)) return false;
+        mJoinTarget->first = localId;
+    }
+    if (previous != localId) updateFallback(findLocalTransport(previous));
+    updateFallback(findLocalTransport(localId));
+    return true;
+}
+
 void SignalingRouter::clearJoinTarget() {
     std::optional<Route> previous;
     {
         std::unique_lock lock(mRouteMutex);
         previous = std::exchange(mJoinTarget, std::nullopt);
+        mBindGuest = {};
     }
     if (previous) {
         updateFallback(findLocalTransport(previous->first));
@@ -134,6 +151,7 @@ void SignalingRouter::clearRoutes() {
         std::unique_lock lock(mRouteMutex);
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
+        mBindGuest = {};
     }
     for (auto& binding : liveBindings()) {
         updateFallback(binding);
@@ -280,6 +298,7 @@ void SignalingRouter::reset() {
         std::unique_lock lock(mRouteMutex);
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
+        mBindGuest = {};
     }
     setOutboundSink({});
     for (auto& binding : liveBindings()) {

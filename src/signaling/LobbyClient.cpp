@@ -12,9 +12,15 @@
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
+#include "ll/api/event/client/ClientCancelJoinLevelEvent.h"
+#include "ll/api/event/client/ClientExitLevelEvent.h"
 #include "ll/api/event/command/ClientCommandRegisterEvent.h"
 #include "ll/api/memory/Hook.h"
+#include "ll/api/service/TargetedBedrock.h"
+#include "mc/client/events/PlayerJoinWorldContext.h"
 #include "mc/client/game/ClientInstance.h"
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/network/GameConnectionInfo.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -25,6 +31,11 @@
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 
+// 客户端内联了默认构造，TypedStorage 会构造空的 partyId 和遥测 optional。
+PlayerJoinWorldContext::PlayerJoinWorldContext()
+: isPartyLeader(false), isPartyDestination(false), isServerTransfer(false),
+  reconnectionType(Connection::ReconnectionType::None) {}
+
 namespace bedlink::signaling {
 struct RoomArg {
     std::string room;
@@ -34,6 +45,23 @@ namespace {
 using Json  = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+std::atomic_bool guestExited{false};
+
+struct WorldJoin {
+    uint64_t hostId;
+    std::string roomName, worldName;
+    std::shared_ptr<bool> cancelled;
+
+    void start(ClientInstance& client) const {
+        NetherNet::NetworkID address;
+        address.emplace<NetherNet::P2P::NetworkID>(NetherNet::P2P::NetworkID{hostId});
+        client.getMinecraftGame_DEPRECATED().joinRemoteServerWithAddress(
+            Social::GameConnectionInfo(Social::ConnectionType::WebSocketsWebRTCSignaling, address),
+            roomName, worldName, NetworkType::External, cancelled, PlayerJoinWorldContext{}
+        );
+    }
+};
 
 std::string frame(std::string_view type, Json payload, std::string_view request = {}) {
     Json msg{
@@ -50,6 +78,8 @@ struct Lobby {
     std::map<std::string, Json>                    rooms;
     std::string                                    serverError;
     std::string                                    room, pending, requestedRoom;
+    std::optional<WorldJoin>                       worldJoin;
+    std::shared_ptr<bool>                          joinCancelled;
     bool                                           host = false, ready = false, connectionLogged = false;
     uint64_t                                       localId     = 0;
     uint64_t                                       browseId    = std::uniform_int_distribution<uint64_t>(1)(random);
@@ -61,6 +91,11 @@ struct Lobby {
     static inline std::random_device               random;
 
     void clearRoom() {
+        worldJoin.reset();
+        if (joinCancelled) {
+            *joinCancelled = true;
+            joinCancelled.reset();
+        }
         if (!room.empty()) {
             router.setOutboundSink({});
             router.clearRoutes();
@@ -93,10 +128,10 @@ struct Lobby {
         requestedRoom.clear();
         router.setOutboundSink([weak  = std::weak_ptr(socket),
                                 id    = room,
-                                local = localId](uint64_t from, uint64_t to, std::string const& data) {
+                                asHost, local = localId](uint64_t from, uint64_t to, std::string const& data) {
             static std::atomic<uint64_t> sequence{0};
             auto                         ws = weak.lock();
-            if (!ws || from != local || data.empty() || data.size() > 65536) return false;
+            if (!ws || (asHost && from != local) || data.empty() || data.size() > 65536) return false;
             return ws->send(frame(
                 "signal.send",
                 {
@@ -120,6 +155,7 @@ struct Lobby {
             if (!ready) throw std::runtime_error(tr("lobby.handshake_rejected", code));
             logger.warn(tr("lobby.error", code));
             serverError = tr("lobby.error", code);
+            if (req == "bind_guest" && joinCancelled) *joinCancelled = true;
             if (req == pending) {
                 pending.clear();
                 requestedRoom.clear();
@@ -167,9 +203,17 @@ struct Lobby {
             auto ttl  = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
             enterRoom(requestedRoom, false);
             grantEnd = Clock::now() + ttl;
-            router.setJoinTarget(localId, peer);
+            router.setJoinTarget(localId, peer, [weak = std::weak_ptr(socket), id = room](uint64_t actualId) {
+                auto ws = weak.lock();
+                return ws && ws->send(frame("room.bind_guest", {{"roomId", id}, {"guestNetherNetId", actualId}}, "bind_guest"));
+            });
+            guestExited = false;
+            joinCancelled = std::make_shared<bool>(false);
+            worldJoin = WorldJoin{peer, p.at("roomName").get<std::string>(), p.at("worldName").get<std::string>(), joinCancelled};
         } else if (!room.empty() && p.value("roomId", std::string{}) == room) {
-            if (type == "room.peer_authorized" && host) {
+            if (type == "room.guest_bound" && !host) {
+                localId = p.at("guestNetherNetId").get<uint64_t>();
+            } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
                 router.authorizeGuest(localId, p.at("guestNetherNetId").get<uint64_t>(), ttl);
             } else if (type == "room.peer_left" && host) {
@@ -192,7 +236,8 @@ struct Lobby {
         auto hosting   = network::getHostingNetworkId();
         auto transport = hosting ? hosting : router.uniqueLocalId();
         auto id        = transport.value_or(browseId);
-        if (socket && (id != localId || ((host || pending == "create") && !hosting))) {
+        bool guestSession = pending == "join" || (!room.empty() && !host);
+        if (socket && ((!guestSession && id != localId) || ((host || pending == "create") && !hosting))) {
             disconnect(); // 中心服随断线撤销旧 ID 的房间和授权。
             nextConnect = now;
         }
@@ -223,6 +268,13 @@ struct Lobby {
             logger.info(tr("lobby.websocket_open"));
         }
         for (auto const& msg : incoming) receive(Json::parse(msg));
+        if (joinCancelled && (*joinCancelled || guestExited.exchange(false)) && pending.empty()) {
+            *joinCancelled = true;
+            worldJoin.reset();
+            router.clearJoinTarget();
+            send("room.leave", {{"roomId", room}}, "leave");
+            pending = "leave";
+        }
         if (now >= deadline) throw std::runtime_error("Lobby handshake or heartbeat timed out");
         if (ready && now >= nextPing) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -257,21 +309,36 @@ std::mutex             mutex;
 std::shared_ptr<Lobby> lobby;
 Clock::time_point      nextTick{};
 ll::event::ListenerPtr commandListener;
+ll::event::ListenerPtr cancelJoinListener, exitLevelListener;
 bool                   commandsRegistered = false;
 
-void tickLobby() {
+void tickLobby(ClientInstance& client) {
     auto now = Clock::now();
     if (now < nextTick) return;
     nextTick = now + 50ms;
 
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     if (!lobby) return;
     try {
         lobby->tick();
+        auto join = std::exchange(lobby->worldJoin, std::nullopt);
+        if (join) {
+            if (client.getLocalPlayer()) {
+                lobby->serverError = tr("lobby.join_from_menu");
+                *join->cancelled = true;
+                return;
+            }
+            lock.unlock();
+            join->start(client);
+        }
     } catch (winrt::hresult_error const& error) {
+        if (!lock.owns_lock()) lock.lock();
+        if (!lobby) return;
         lobby->failed(fmt::format("{} (0x{:08X})", winrt::to_string(error.message()),
                                   static_cast<uint32_t>(error.code().value)));
     } catch (std::exception const& error) {
+        if (!lock.owns_lock()) lock.lock();
+        if (!lobby) return;
         lobby->failed(error.what());
     }
 }
@@ -286,7 +353,7 @@ LL_TYPE_INSTANCE_HOOK(
     bool allowGameUpdate
 ) {
     bool updated = origin(isInitFinished, allowGameUpdate);
-    tickLobby();
+    if (this->isPrimaryClient()) tickLobby(*this);
     return updated;
 }
 
@@ -303,8 +370,11 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
         return "lobby.room_state";
     }
     auto hosting   = network::getHostingNetworkId();
-    auto transport = hosting ? hosting : s.router.uniqueLocalId();
-    if (command != "leave" && (transport != s.localId || (command == "create" && !hosting))) {
+    if (command == "join") {
+        auto client = ll::service::getClientInstance();
+        if (!client || client->getLocalPlayer()) return "lobby.join_from_menu";
+    }
+    if (command == "create" && hosting != s.localId) {
         return "lobby.need_transport";
     }
     if (command == "create") {
@@ -438,6 +508,10 @@ bool applyLobbySettings(std::string const& url, bool autoConnect) {
 
 void enableLobby() {
     LobbyUpdateHookRegistrar::hook();
+    auto& bus = ll::event::EventBus::getInstance();
+    auto guestEnded = [](auto& event) { if (event.self().isPrimaryClient()) guestExited = true; };
+    cancelJoinListener = bus.emplaceListener<ll::event::ClientCancelJoinLevelEvent>(guestEnded);
+    exitLevelListener = bus.emplaceListener<ll::event::ClientExitLevelEvent>(guestEnded);
     commandListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCommandRegisterEvent>(
         [](ll::event::ClientCommandRegisterEvent&) {
             if (commandsRegistered) return;
@@ -457,6 +531,11 @@ void enableLobby() {
 
 void disableLobby() {
     LobbyUpdateHookRegistrar::unhook();
+    auto& bus = ll::event::EventBus::getInstance();
+    bus.removeListener(cancelJoinListener);
+    bus.removeListener(exitLevelListener);
+    cancelJoinListener.reset();
+    exitLevelListener.reset();
     if (commandListener) {
         ll::event::EventBus::getInstance().removeListener(commandListener);
         commandListener.reset();

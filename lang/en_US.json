@@ -53,6 +53,7 @@
     "lobby.count": "Lobby rooms: {}",
     "lobby.room_state": "Finish the pending request or leave the current room first.",
     "lobby.room_name_required": "Enter a room name.",
+    "lobby.join_from_menu": "Return to the main menu before joining a lobby room.",
     "lobby.need_transport": "The game has no matching NetherNet ID yet. To create a room, host a multiplayer world first.",
     "lobby.requested": "Lobby request sent. See the BedLink log for the result.",
     "mod.loaded": "Mod loaded",

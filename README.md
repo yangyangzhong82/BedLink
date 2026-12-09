@@ -15,14 +15,25 @@ xmake -y
 
 ## 启动大厅服务端
 
-安装 Go 1.24 或更高版本，在仓库根目录运行：
+部署时，直接启动 `bedlink-server`（Windows 为 `bedlink-server.exe`）。首次启动会在程序旁生成 `bedlink-server.json` 并启动大厅。以后编辑这个文件并重启服务即可，示例默认值如下。
+
+```json
+{
+    "listen": "127.0.0.1:8080",
+    "stunServers": ["stun:stun.cloudflare.com:3478"]
+}
+```
+
+- **同机反向代理**可直接使用默认配置，将 `wss://你的域名/ws` 转发到 `ws://127.0.0.1:8080/ws`。
+- **客户端直接连接**时，把 `listen` 改为 `0.0.0.0:8080`，允许该 TCP 端口入站，玩家填写 `ws://服务器IP:8080/ws`。
+- **自定义配置位置**可用 `-config 配置文件路径`。原有 `-listen` 和 `-stun` 仍可覆盖本次启动的设置。
+
+从源码运行需 Go 1.24 或更高版本。在仓库根目录执行以下命令，配置文件会保存在 `server` 目录中。
 
 ```powershell
 cd server
-go run ./cmd/bedlink-server
+go run ./cmd/bedlink-server -config bedlink-server.json
 ```
-
-默认 WebSocket 地址为 `ws://127.0.0.1:8080/ws`。局域网联调时可用 `-listen 0.0.0.0:8080` 监听网卡地址。通过 `-stun` 可指定逗号分隔的公共 STUN 地址。公网使用 `wss://` 时，由反向代理终止 TLS 并转发到 `/ws`。
 
 基础版支持无密码房间。房间人数按房主及已获准且仍在房间内的大厅连接计算。信令授权有效期为 10 分钟。客机离开或断线时释放名额，房主离开时关闭房间。
 
@@ -38,10 +49,10 @@ go run ./cmd/bedlink-server
 | --- | --- |
 | `/bedlink list` | 显示已同步的房间名和房间 ID |
 | `/bedlink create 房间名` | 将当前多人世界发布到大厅，使用配置中的人数上限和区域 |
-| `/bedlink join 房间ID` | 请求大厅授权并建立信令路由，需要游戏已创建本地 NetherNet 传输 |
+| `/bedlink join 房间ID` | 从主菜单申请加入房间，获批后由游戏连接房主的世界 |
 | `/bedlink leave` | 客机退出大厅房间，房主执行时关闭房间 |
 
-主菜单使用临时 ID 浏览大厅；游戏提供可用的 NetherNet ID 后会自动重新握手。大厅用临时昵称显示客户端，发布时使用输入的房间名作为世界标签。连接中断后会清除房间和授权，按 `reconnectBaseMs` 指数退避重连，最长间隔 30 秒。自动进入 Minecraft 世界仍待接入。
+主菜单可用临时 ID 浏览和申请入房。游戏开始连接时，如果客机的 NetherNet ID 发生变化，中心服会在同一连接上更新授权并保留房间名额，此功能需要同步更新大厅服务端。大厅用临时昵称显示客户端，发布时使用输入的房间名作为世界标签。连接中断后会清除房间和授权，按 `reconnectBaseMs` 指数退避重连，最长间隔 30 秒。
 
 ## License
 
