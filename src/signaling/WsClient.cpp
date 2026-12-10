@@ -19,7 +19,44 @@ struct Frames {
     std::mutex              mutex;
     std::deque<std::string> incoming;
     std::deque<std::string> outgoing;
+    size_t                  incomingBytes = 0;
+    DataWriter              writer{nullptr};
+    bool                    writing = false;
+    Clock::time_point       writeDeadline;
     bool                    closed = false;
+
+    // 持锁领取唯一的写任务。归还任务和检查空队列在同一把锁内完成。
+    bool startWrite() {
+        if (closed || !writer || writing || outgoing.empty()) return false;
+        writing = true;
+        writeDeadline = Clock::now() + std::chrono::seconds(5);
+        return true;
+    }
+
+    static winrt::fire_and_forget drain(std::shared_ptr<Frames> queue) {
+        try {
+            co_await winrt::resume_background();
+            for (;;) {
+                std::string message;
+                {
+                    std::lock_guard lock(queue->mutex);
+                    if (queue->closed || queue->outgoing.empty()) {
+                        queue->writing = false;
+                        co_return;
+                    }
+                    message = std::move(queue->outgoing.front());
+                    queue->outgoing.pop_front();
+                    queue->writeDeadline = Clock::now() + std::chrono::seconds(5);
+                }
+                auto* bytes = reinterpret_cast<uint8_t const*>(message.data());
+                queue->writer.WriteBytes({bytes, bytes + message.size()});
+                co_await queue->writer.StoreAsync();
+            }
+        } catch (winrt::hresult_error const&) {
+            std::lock_guard lock(queue->mutex);
+            queue->closed = true;
+        }
+    }
 };
 } // namespace
 
@@ -27,8 +64,6 @@ struct WsClient::Impl {
     MessageWebSocket         socket;
     std::shared_ptr<Frames>  frames = std::make_shared<Frames>();
     IAsyncAction             connecting{nullptr};
-    DataWriter               writer{nullptr};
-    DataWriterStoreOperation writing{nullptr};
     Clock::time_point        deadline;
     bool                     isConnected = false;
 
@@ -42,15 +77,21 @@ struct WsClient::Impl {
         socket.MessageReceived([queue = frames](auto const&, MessageWebSocketMessageReceivedEventArgs const& args) {
             std::lock_guard lock(queue->mutex);
             try {
-                if (args.MessageType() != SocketMessageType::Utf8 || queue->incoming.size() >= 128) {
+                if (args.MessageType() != SocketMessageType::Utf8 || queue->incoming.size() >= 512) {
                     queue->closed = true;
                     return;
                 }
                 auto        reader = args.GetDataReader();
-                std::string message(reader.UnconsumedBufferLength(), '\0');
+                auto size = reader.UnconsumedBufferLength();
+                if (queue->incomingBytes + size > 128 * 1024 * 1024) {
+                    queue->closed = true;
+                    return;
+                }
+                std::string message(size, '\0');
                 auto*       bytes = reinterpret_cast<uint8_t*>(message.data());
                 reader.ReadBytes({bytes, bytes + message.size()});
                 queue->incoming.push_back(std::move(message));
+                queue->incomingBytes += size;
             } catch (winrt::hresult_error const&) {
                 queue->closed = true;
             }
@@ -64,6 +105,10 @@ struct WsClient::Impl {
     }
 
     ~Impl() {
+        {
+            std::lock_guard lock(frames->mutex);
+            frames->closed = true;
+        }
         try {
             socket.Close();
         } catch (winrt::hresult_error const&) {}
@@ -74,10 +119,14 @@ WsClient::WsClient(std::string const& url) : mImpl(std::make_unique<Impl>(url)) 
 WsClient::~WsClient() = default;
 
 bool WsClient::send(std::string message) {
-    auto&           queue = *mImpl->frames;
-    std::lock_guard lock(queue.mutex);
-    if (queue.closed || queue.outgoing.size() >= 128) return false;
-    queue.outgoing.push_back(std::move(message));
+    auto queue = mImpl->frames;
+    {
+        std::lock_guard lock(queue->mutex);
+        if (queue->closed || queue->outgoing.size() >= 128) return false;
+        queue->outgoing.push_back(std::move(message));
+        if (!queue->startWrite()) return true;
+    }
+    Frames::drain(std::move(queue));
     return true;
 }
 
@@ -90,31 +139,21 @@ bool WsClient::poll(std::deque<std::string>& received) {
         }
         s.connecting.GetResults();
         s.connecting = nullptr;
-        s.writer     = DataWriter(s.socket.OutputStream());
         s.isConnected = true;
-    }
-    auto&       queue = *s.frames;
-    std::string next;
-    {
-        std::lock_guard lock(queue.mutex);
-        if (queue.closed) return false;
-        received.swap(queue.incoming);
-        if (s.writing) {
-            if (s.writing.Status() == AsyncStatus::Started) {
-                if (Clock::now() >= s.deadline) throw std::runtime_error("WebSocket write timed out after 5 seconds");
-                return true;
-            }
-            s.writing.GetResults();
-            s.writing = nullptr;
+        bool start;
+        {
+            std::lock_guard lock(s.frames->mutex);
+            s.frames->writer = DataWriter(s.socket.OutputStream());
+            start = s.frames->startWrite();
         }
-        if (queue.outgoing.empty()) return true;
-        next = std::move(queue.outgoing.front());
-        queue.outgoing.pop_front();
+        if (start) Frames::drain(s.frames);
     }
-    auto* bytes = reinterpret_cast<uint8_t const*>(next.data());
-    s.writer.WriteBytes({bytes, bytes + next.size()});
-    s.writing  = s.writer.StoreAsync();
-    s.deadline = Clock::now() + std::chrono::seconds(5);
+    std::lock_guard lock(s.frames->mutex);
+    if (s.frames->closed) return false;
+    if (s.frames->writing && Clock::now() >= s.frames->writeDeadline)
+        throw std::runtime_error("WebSocket write timed out after 5 seconds");
+    received.swap(s.frames->incoming);
+    s.frames->incomingBytes = 0;
     return true;
 }
 

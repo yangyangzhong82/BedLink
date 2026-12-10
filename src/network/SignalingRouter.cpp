@@ -90,6 +90,29 @@ void SignalingRouter::setOutboundSink(OutboundSink sink) {
     mOutboundSink = std::move(sink);
 }
 
+void SignalingRouter::applyRelayConfig(uint64_t localId, std::vector<NetherNet::StunRelayServer> servers) {
+    {
+        std::unique_lock lock(mRouteMutex);
+        mRelayConfigs[localId] = std::move(servers);
+    }
+    for (auto const& binding : liveBindings()) {
+        if (binding->localId == localId) updateRelayConfig(binding);
+    }
+}
+
+void SignalingRouter::updateRelayConfig(std::shared_ptr<TransportBinding> const& binding) {
+    if (!binding) return;
+    std::lock_guard lock(binding->mutex);
+    std::vector<NetherNet::StunRelayServer> servers;
+    {
+        std::shared_lock routes(mRouteMutex);
+        auto it = mRelayConfigs.find(binding->localId);
+        if (it == mRelayConfigs.end()) return;
+        servers = it->second;
+    }
+    binding->transport->SetRelayConfig(servers);
+}
+
 void SignalingRouter::authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl) {
     {
         std::unique_lock lock(mRouteMutex);
@@ -127,9 +150,19 @@ bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId) {
         previous = mJoinTarget->first;
         // 同一 WebSocket 上，先排队更新授权，再允许原版发出首条信令。
         if (previous != localId && !mBindGuest(localId)) return false;
+        // 入房批准时可能还没有实际 Transport，将中继配置随客机 ID 一起迁移。
+        if (previous != localId) {
+            auto relay = mRelayConfigs.extract(previous);
+            if (!relay.empty()) {
+                relay.key() = localId;
+                mRelayConfigs.erase(localId);
+                mRelayConfigs.insert(std::move(relay));
+            }
+        }
         mJoinTarget->first = localId;
     }
     if (previous != localId) updateFallback(findLocalTransport(previous));
+    updateRelayConfig(findLocalTransport(localId));
     updateFallback(findLocalTransport(localId));
     return true;
 }
@@ -140,6 +173,7 @@ void SignalingRouter::clearJoinTarget() {
         std::unique_lock lock(mRouteMutex);
         previous = std::exchange(mJoinTarget, std::nullopt);
         mBindGuest = {};
+        if (previous) mRelayConfigs.erase(previous->first);
     }
     if (previous) {
         updateFallback(findLocalTransport(previous->first));
@@ -152,6 +186,7 @@ void SignalingRouter::clearRoutes() {
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
         mBindGuest = {};
+        mRelayConfigs.clear();
     }
     for (auto& binding : liveBindings()) {
         updateFallback(binding);
@@ -223,6 +258,7 @@ TransportPtr SignalingRouter::trackTransport(TransportPtr transport, uint64_t lo
         binding.reset();
     });
     transport.release();
+    updateRelayConfig(binding);
     updateFallback(binding);
     return handle;
 }
@@ -299,6 +335,7 @@ void SignalingRouter::reset() {
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
         mBindGuest = {};
+        mRelayConfigs.clear();
     }
     setOutboundSink({});
     for (auto& binding : liveBindings()) {

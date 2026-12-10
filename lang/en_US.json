@@ -49,6 +49,8 @@
     "lobby.handshake_rejected": "Lobby server rejected the handshake with code {}",
     "lobby.retry": "Could not connect to lobby server {}: {}. Retrying in {} ms",
     "lobby.error": "Lobby request failed: {}",
+    "lobby.invalid_frame": "Skipped an invalid lobby message: {}",
+    "lobby.need_announcement": "The world has not announced its multiplayer details yet. Try again in a moment.",
     "lobby.room": "Entered lobby room {}",
     "lobby.join_world": "Connecting to world “{}” using host NetherNet ID {}.",
     "lobby.update_server": "This lobby server cannot bind the game connection. Ask the administrator to update bedlink-server and try again.",

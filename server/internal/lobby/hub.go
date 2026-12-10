@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"bedlink/server/internal/turn"
+
 	"github.com/gorilla/websocket"
 )
 
@@ -42,11 +44,12 @@ type identity struct {
 
 type client struct {
 	identity
-	conn *websocket.Conn
-	out  chan message
-	done chan struct{}
-	once sync.Once
-	room *room
+	sessionID string
+	conn      *websocket.Conn
+	out       chan message
+	done      chan struct{}
+	once      sync.Once
+	room      *room
 }
 
 func (c *client) stop() {
@@ -96,16 +99,29 @@ type Hub struct {
 	peers    map[uint64]*client
 	rooms    map[string]*room
 	stun     []string
-	ice      []fields
+	ice      []turn.ICEServer
+	turn     *turn.CredentialIssuer
 	upgrader websocket.Upgrader
 }
 
 func New(stun []string) *Hub {
-	ice := []fields{}
+	return NewWithTURN(stun, nil)
+}
+
+func NewWithTURN(stun []string, issuer *turn.CredentialIssuer) *Hub {
+	ice := []turn.ICEServer{}
 	for _, url := range stun {
-		ice = append(ice, fields{"urls": []string{url}})
+		ice = append(ice, turn.ICEServer{URLs: []string{url}})
 	}
-	return &Hub{peers: make(map[uint64]*client), rooms: make(map[string]*room), stun: stun, ice: ice}
+	return &Hub{peers: make(map[uint64]*client), rooms: make(map[string]*room), stun: stun, ice: ice, turn: issuer}
+}
+
+func (h *Hub) iceServers(c *client) []turn.ICEServer {
+	if h.turn == nil {
+		return h.ice
+	}
+	servers := append([]turn.ICEServer{}, h.ice...)
+	return append(servers, h.turn.Issue(c.sessionID))
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -172,13 +188,26 @@ func (h *Hub) handle(c *client, req request) {
 			return
 		}
 		c.identity = id
+		c.sessionID = rand.Text()
 		h.peers[id.NetworkID] = c
-		c.send("welcome", req.ReqID, fields{"sessionId": rand.Text(), "heartbeatIntervalMs": heartbeat.Milliseconds(), "stunServers": h.stun})
+		c.send("welcome", req.ReqID, fields{"sessionId": c.sessionID, "heartbeatIntervalMs": heartbeat.Milliseconds(), "stunServers": h.stun, "worldUpdates": true})
 	case "ping":
 		var p struct {
 			ClientTs int64 `json:"clientTs"`
 		}
 		if decode(c, req, &p) {
+			if r := c.room; r != nil && r.host == c {
+				expired := false
+				for guest := range r.reserved {
+					if !time.Now().Before(r.guests[guest]) {
+						h.removeGuest(r, guest)
+						expired = true
+					}
+				}
+				if expired {
+					h.publish(r)
+				}
+			}
 			c.send("pong", req.ReqID, fields{"clientTs": p.ClientTs, "serverTs": time.Now().UnixMilli()})
 		}
 	case "room.list":
@@ -189,6 +218,8 @@ func (h *Hub) handle(c *client, req request) {
 		h.join(c, req)
 	case "room.bind_guest":
 		h.bindGuest(c, req)
+	case "room.update":
+		h.updateRoom(c, req)
 	case "room.close", "room.leave":
 		h.exitRoom(c, req)
 	case "signal.send":

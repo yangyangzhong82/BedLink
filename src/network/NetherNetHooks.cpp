@@ -9,9 +9,18 @@
 #include "mc/network/ClientNetherNetConnector.h"
 #include "mc/network/GameConnectionInfo.h"
 #include "mc/network/NetherNetTransportFactory.h"
+#include "mc/network/ServerNetworkHandler.h"
+#include "mc/network/NetworkIdentifier.h"
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/level/ILevel.h"
+#include "mc/world/level/storage/LevelData.h"
 #include "mc/network/ServerNetherNetConnector.h"
 
 #include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <magic_enum/magic_enum.hpp>
+#include <mutex>
 #include <utility>
 
 namespace bedlink::network {
@@ -20,6 +29,43 @@ namespace {
 
 // 0 表示当前未托管
 std::atomic<uint64_t> gHostingId{0};
+std::mutex announcementMutex;
+uint64_t announcementId = 0;
+std::optional<WorldAnnouncement> announcement;
+
+LL_TYPE_INSTANCE_HOOK(
+    HostWorldTickHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::$onTick, void
+) {
+    origin();
+    auto id = gHostingId.load();
+    if (!id) return;
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point nextSample{};
+    auto now = Clock::now();
+    if (now < nextSample) return;
+    nextSample = now + std::chrono::seconds(1);
+    auto level = this->mLevel.get().get();
+    if (level) {
+        auto const& world = level->getLevelData().mLevelName.get();
+        auto mode = magic_enum::enum_name(level->getDefaultGameType());
+        int capacity = this->mMaxNumPlayers;
+        if (world.empty()) return;
+        WorldAnnouncement current{world, std::string(mode), level->getActivePlayerCount(),
+                                  capacity > 0 ? capacity : config.defaultMaxPlayers, {}};
+        level->forEachPlayer([&](Player& player) {
+            auto const& address = player.getNetworkIdentifier();
+            if (address.mType == NetworkIdentifier::Type::NetherNet) {
+                if (auto peer = toP2PId(address.mNetherNetId)) current.peers.push_back(*peer);
+            }
+            return true;
+        });
+        std::ranges::sort(current.peers);
+        std::lock_guard lock(announcementMutex);
+        announcementId = id;
+        announcement = std::move(current);
+    }
+}
 
 // 保留原版释放器，按本地 P2P ID 登记句柄。
 LL_TYPE_INSTANCE_HOOK(
@@ -85,7 +131,10 @@ LL_TYPE_INSTANCE_HOOK(
     &ServerNetherNetConnector::$disconnect,
     void
 ) {
-    if (gHostingId.exchange(0) != 0) {
+    auto id = toP2PId(this->mNetworkID.get());
+    if (id && gHostingId.compare_exchange_strong(*id, 0)) {
+        std::lock_guard lock(announcementMutex);
+        if (announcementId == *id) announcement.reset();
         logger.info(tr("network.host_stopped"));
     }
     origin();
@@ -108,7 +157,7 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 using NetherNetHookRegistrar = ll::memory::HookRegistrar<
-    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook>;
+    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook, HostWorldTickHook>;
 
 } // namespace
 
@@ -121,6 +170,13 @@ void disableNetherNetHooks() {
     NetherNetHookRegistrar::unhook();
     SignalingRouter::getInstance().reset();
     gHostingId = 0;
+    std::lock_guard lock(announcementMutex);
+    announcement.reset();
+}
+
+std::optional<WorldAnnouncement> getWorldAnnouncement(uint64_t hostId) {
+    std::lock_guard lock(announcementMutex);
+    return announcementId == hostId ? announcement : std::nullopt;
 }
 
 std::optional<uint64_t> getHostingNetworkId() {

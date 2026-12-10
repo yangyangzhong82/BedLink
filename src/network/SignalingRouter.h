@@ -3,6 +3,7 @@
 #include "mc/deps/nether_net/INetherNetTransportInterface.h"
 #include "mc/deps/nether_net/ISignalingInterface.h"
 #include "mc/deps/nether_net/NetworkID.h"
+#include "mc/deps/nether_net/StunRelayServer.h"
 
 #include <chrono>
 #include <functional>
@@ -40,6 +41,7 @@ public:
     static SignalingRouter& getInstance();
 
     void setOutboundSink(OutboundSink sink);
+    void applyRelayConfig(uint64_t localId, std::vector<NetherNet::StunRelayServer> servers);
     // localId 是本次房间使用的本地 P2P ID。
     void authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl);
     void revokeGuest(uint64_t localId, uint64_t guestId);
@@ -63,11 +65,13 @@ private:
     std::shared_ptr<TransportBinding> findLocalTransport(uint64_t localId);
     std::vector<std::shared_ptr<TransportBinding>> liveBindings();
     void updateFallback(std::shared_ptr<TransportBinding> const& binding);
+    void updateRelayConfig(std::shared_ptr<TransportBinding> const& binding);
 
     mutable std::shared_mutex                               mRouteMutex;
     std::map<Route, std::chrono::steady_clock::time_point>   mAuthorizedGuests;
     std::optional<Route>                                    mJoinTarget;
     BindGuest                                               mBindGuest;
+    std::unordered_map<uint64_t, std::vector<NetherNet::StunRelayServer>> mRelayConfigs;
     std::mutex                                              mSinkMutex;
     OutboundSink                                            mOutboundSink;
     std::mutex                                              mBindingMutex;

@@ -129,11 +129,12 @@ bool insertLobbyPage(std::string& js, Page const& p) {
         "l.unshift({variant:'secondary',text:bedlinkPage.title,narrationSuffix:bedlinkPage.title,"
         "onClick:()=>bedlinkShow(true)});"
     );
-    js.insert(start + lobbyComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);" + p.script);
+    js.insert(start + lobbyComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
+    js.insert(start, p.script + "\n");
     return true;
 }
 
-bool insertSettingsPage(std::string& js, Page const& p) {
+bool insertSettingsPage(std::string& js) {
     auto item = js.find(settingsItem);
     auto select = js.find(settingsSelect, item);
     auto loading = js.find(settingsLoading, item);
@@ -153,7 +154,7 @@ bool insertSettingsPage(std::string& js, Page const& p) {
         "{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
         "t.createElement(mpe,{selectedTab:bedlinkSelected,tabs:a})))");
     js.insert(render, "const bedlinkSelected=k(value=>bedlinkOpen?'bedlink-create-room':value,[bedlinkOpen],[n]);");
-    js.insert(start + settingsComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);" + p.script);
+    js.insert(start + settingsComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
     js.insert(loading,
         "bedlink&&t.createElement(re,{when:bedlinkMultiplayer},t.createElement(XJ.ListItem,"
         "{value:bedlinkValue,selected:bedlinkActive,onSelect:()=>bedlink.show(true),"
@@ -172,7 +173,7 @@ bool insertSettingsPage(std::string& js, Page const& p) {
 }
 
 bool insertPages(std::string& js, Page const& p) {
-    return insertLobbyPage(js, p) && insertSettingsPage(js, p);
+    return insertLobbyPage(js, p) && insertSettingsPage(js);
 }
 
 bool writeBytes(Response& response, std::string const& data) {

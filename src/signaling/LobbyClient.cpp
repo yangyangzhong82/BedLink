@@ -76,11 +76,14 @@ struct Lobby {
     network::SignalingRouter&                      router = network::SignalingRouter::getInstance();
     std::shared_ptr<WsClient>                      socket;
     std::map<std::string, Json>                    rooms;
+    std::vector<std::string>                       stunServers;
     std::string                                    serverError;
     std::string                                    room, pending, requestedRoom;
     std::optional<WorldJoin>                       worldJoin;
     std::shared_ptr<bool>                          joinCancelled;
     bool                                           host = false, ready = false, connectionLogged = false;
+    bool                                           worldUpdates = false;
+    std::optional<network::WorldAnnouncement>      advertised;
     uint64_t                                       localId     = 0;
     uint64_t                                       browseId    = std::uniform_int_distribution<uint64_t>(1)(random);
     int                                            protocol    = ll::getNetworkProtocolVersion();
@@ -88,6 +91,7 @@ struct Lobby {
     std::chrono::milliseconds                      base{std::clamp(config.reconnectBaseMs, 100, 30000)};
     std::chrono::milliseconds                      retry = base, heartbeat{5000};
     Clock::time_point                              nextConnect{}, nextPing{}, deadline{}, grantEnd{};
+    Clock::time_point                              requestDeadline{};
     static inline std::random_device               random;
 
     void clearRoom() {
@@ -104,12 +108,14 @@ struct Lobby {
         pending.clear();
         requestedRoom.clear();
         host = false;
+        advertised.reset();
     }
 
     void disconnect() {
         clearRoom();
         socket.reset();
         rooms.clear();
+        stunServers.clear();
         serverError.clear();
         ready = false;
         connectionLogged = false;
@@ -119,6 +125,33 @@ struct Lobby {
         if (!socket->send(frame(type, std::move(payload), request))) {
             throw std::runtime_error("WebSocket send queue unavailable");
         }
+    }
+
+    std::vector<NetherNet::StunRelayServer> relayServers(Json const& payload) const {
+        std::vector<NetherNet::StunRelayServer> servers;
+        auto ice = payload.find("iceServers");
+        if (ice != payload.end() && !ice->is_null()) {
+            for (auto const& server : *ice) {
+                auto const& urls = server.at("urls");
+                auto username = server.value("username", std::string{});
+                auto password = server.value("credential", std::string{});
+                auto append = [&](std::string const& uri) {
+                    if (!uri.empty()) servers.push_back({uri, username, password});
+                };
+                if (urls.is_string()) append(urls.get_ref<std::string const&>());
+                else for (auto const& url : urls) append(url.get_ref<std::string const&>());
+            }
+        }
+        if (servers.empty()) {
+            auto append = [&](std::string const& uri) {
+                if (!uri.empty() && !std::ranges::any_of(servers, [&](auto const& s) { return s.mUri == uri; })) {
+                    servers.push_back({uri, {}, {}});
+                }
+            };
+            for (auto const& uri : stunServers) append(uri);
+            for (auto const& uri : config.fallbackStunServers) append(uri);
+        }
+        return servers;
     }
 
     void enterRoom(std::string id, bool asHost) {
@@ -173,6 +206,10 @@ struct Lobby {
             heartbeat = std::chrono::milliseconds(std::clamp(p.at("heartbeatIntervalMs").get<int>(), 100, 60000));
             nextPing  = Clock::now() + heartbeat;
             deadline  = Clock::now() + heartbeat * 3;
+            auto stun = p.find("stunServers");
+            stunServers = stun != p.end() && !stun->is_null() ? stun->get<std::vector<std::string>>()
+                                                            : std::vector<std::string>{};
+            worldUpdates = p.value("worldUpdates", false);
             retry     = base;
             ready     = true;
             serverError.clear();
@@ -181,45 +218,55 @@ struct Lobby {
                 "lobby.connected_detail",
                 localId,
                 heartbeat.count(),
-                p.value("stunServers", Json::array()).size()
+                stunServers.size()
             ));
             return;
         }
         if (type == "pong") {
             deadline = Clock::now() + heartbeat * 3;
         } else if (type == "room.snapshot") {
-            rooms.clear();
-            for (auto const& item : p.at("rooms")) {
-                rooms[item.at("roomId").get<std::string>()] = item;
+            decltype(rooms) snapshot;
+            for (auto const& item : p.at("rooms").get_ref<Json::array_t const&>()) {
+                item.at("roomName").get_ref<std::string const&>();
+                snapshot[item.at("roomId").get<std::string>()] = item;
             }
+            rooms.swap(snapshot);
         } else if (type == "room.delta") {
             auto id = p.at("roomId").get<std::string>();
             if (p.at("op") == "remove") {
                 rooms.erase(id);
                 if (id == room) clearRoom();
             } else if (p.at("op") == "upsert") {
-                rooms[id] = p.at("room");
+                auto const& item = p.at("room");
+                item.at("roomName").get_ref<std::string const&>();
+                if (item.at("roomId").get<std::string>() == id) rooms[id] = item;
             }
         } else if (type == "room.created" && req == "create" && pending == req) {
             enterRoom(p.at("roomId").get<std::string>(), true);
         } else if (type == "room.join_approved" && req == "join" && pending == req && p.at("roomId") == requestedRoom) {
             auto peer = p.at("hostNetherNetId").get<uint64_t>();
             auto ttl  = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
+            auto relays = relayServers(p);
+            WorldJoin join{peer, p.at("roomName").get<std::string>(), p.at("worldName").get<std::string>(),
+                           std::make_shared<bool>(false)};
             enterRoom(requestedRoom, false);
             grantEnd = Clock::now() + ttl;
+            router.applyRelayConfig(localId, std::move(relays));
             router.setJoinTarget(localId, peer, [weak = std::weak_ptr(socket), id = room](uint64_t actualId) {
                 auto ws = weak.lock();
                 return ws && ws->send(frame("room.bind_guest", {{"roomId", id}, {"guestNetherNetId", actualId}}, "bind_guest"));
             });
             guestExited = false;
-            joinCancelled = std::make_shared<bool>(false);
-            worldJoin = WorldJoin{peer, p.at("roomName").get<std::string>(), p.at("worldName").get<std::string>(), joinCancelled};
+            joinCancelled = join.cancelled;
+            worldJoin = std::move(join);
         } else if (!room.empty() && p.value("roomId", std::string{}) == room) {
             if (type == "room.guest_bound" && !host) {
                 localId = p.at("guestNetherNetId").get<uint64_t>();
             } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
-                router.authorizeGuest(localId, p.at("guestNetherNetId").get<uint64_t>(), ttl);
+                auto guest = p.at("guestNetherNetId").get<uint64_t>();
+                router.applyRelayConfig(localId, relayServers(p));
+                router.authorizeGuest(localId, guest, ttl);
             } else if (type == "room.peer_left" && host) {
                 router.revokeGuest(localId, p.at("guestNetherNetId").get<uint64_t>());
             } else if (type == "signal.deliver" && p.at("to") == localId) {
@@ -235,14 +282,31 @@ struct Lobby {
         }
     }
 
+    void receiveFrame(std::string const& bytes) {
+        if (!ready) {
+            receive(Json::parse(bytes));
+            return;
+        }
+        try {
+            receive(Json::parse(bytes));
+        } catch (Json::exception const& error) {
+            logger.warn(tr("lobby.invalid_frame", error.what()));
+        }
+    }
+
+    void awaitReply(std::string_view request) {
+        pending = request;
+        requestDeadline = Clock::now() + 15s;
+    }
+
     void tick() {
         auto now       = Clock::now();
         auto hosting   = network::getHostingNetworkId();
         auto transport = hosting ? hosting : router.uniqueLocalId();
         auto id        = transport.value_or(browseId);
-        bool guestSession = pending == "join" || (!room.empty() && !host);
-        if (socket && ((!guestSession && id != localId) || ((host || pending == "create") && !hosting))) {
-            disconnect(); // 中心服随断线撤销旧 ID 的房间和授权。
+        // 退档后沿用大厅身份。下次托管使用不同的 ID 时才重新登记。
+        if (socket && room.empty() && pending.empty() && hosting && *hosting != localId) {
+            disconnect();
             nextConnect = now;
         }
         if (!socket) {
@@ -271,14 +335,29 @@ struct Lobby {
             connectionLogged = true;
             logger.info(tr("lobby.websocket_open"));
         }
-        for (auto const& msg : incoming) receive(Json::parse(msg));
+        for (auto const& msg : incoming) receiveFrame(msg);
+        if (host && pending.empty()) {
+            if (hosting != localId) {
+                send("room.close", {{"roomId", room}}, "leave");
+                awaitReply("leave");
+            } else if (worldUpdates) {
+                auto current = network::getWorldAnnouncement(localId);
+                if (current && current != advertised) {
+                    send("room.update", {{"roomId", room}, {"worldName", current->name}, {"gameMode", current->mode},
+                                         {"currentPlayers", current->players}, {"maxPlayers", current->capacity},
+                                         {"connectedPeers", current->peers}});
+                    advertised = std::move(current);
+                }
+            }
+        }
         if (joinCancelled && (*joinCancelled || guestExited.exchange(false)) && pending.empty()) {
             *joinCancelled = true;
             worldJoin.reset();
             router.clearJoinTarget();
             send("room.leave", {{"roomId", room}}, "leave");
-            pending = "leave";
+            awaitReply("leave");
         }
+        if (!pending.empty() && now >= requestDeadline) throw std::runtime_error("Lobby room request timed out");
         if (now >= deadline) throw std::runtime_error("Lobby handshake or heartbeat timed out");
         if (ready && now >= nextPing) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -383,17 +462,22 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
         return "lobby.need_transport";
     }
     if (command == "create") {
+        auto world = network::getWorldAnnouncement(s.localId);
+        if (!world) return "lobby.need_announcement";
         s.send(
             "room.create",
             {
                 {"hostNetherNetId", s.localId               },
                 {"roomName",        arg                     },
-                {"worldName",       arg                     },
+                {"worldName",       world->name             },
+                {"gameMode",        world->mode             },
+                {"currentPlayers",  world->players          },
                 {"region",          config.defaultRegion    },
-                {"maxPlayers",      config.defaultMaxPlayers}
+                {"maxPlayers",      world->capacity         }
         },
             command
         );
+        s.advertised = std::move(world);
     } else if (command == "join") {
         s.send(
             "room.join_request",
@@ -414,7 +498,7 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
             command
         );
     }
-    s.pending = command;
+    s.awaitReply(command);
     s.serverError.clear();
     return {};
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bedlink/server/internal/lobby"
+	"bedlink/server/internal/turn"
 )
 
 func main() {
@@ -48,7 +49,11 @@ func main() {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /ws", lobby.New(servers))
+	issuer, err := turn.NewCredentialIssuer(cfg.TURN)
+	if err != nil {
+		log.Fatalf("TURN 配置无效：%v", err)
+	}
+	mux.Handle("GET /ws", lobby.NewWithTURN(servers, issuer))
 	server := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {

@@ -2,6 +2,7 @@ package lobby
 
 import (
 	"crypto/rand"
+	"slices"
 	"strings"
 	"time"
 )
@@ -27,6 +28,9 @@ type room struct {
 	host *client
 	// 成员随大厅连接保留，信令授权有独立的过期时间。
 	guests map[*client]time.Time
+	// 有世界人数上报时，仅未进世界的申请需要额外预留名额。
+	reported bool
+	reserved map[*client]bool
 }
 
 func (h *Hub) broadcast(payload fields) {
@@ -36,9 +40,11 @@ func (h *Hub) broadcast(payload fields) {
 }
 
 func (r *room) refreshOccupancy() {
-	r.info.Players = 1 + len(r.guests)
+	if !r.reported {
+		r.info.Players = 1 + len(r.guests)
+	}
 	r.info.State = "open"
-	if r.info.Players >= r.info.Capacity {
+	if r.info.Players >= r.info.Capacity-len(r.reserved) {
 		r.info.State = "full"
 	}
 }
@@ -79,6 +85,7 @@ func (h *Hub) create(c *client, req request) {
 		World    string   `json:"worldName"`
 		Mode     string   `json:"gameMode"`
 		Capacity int      `json:"maxPlayers"`
+		Players  *int     `json:"currentPlayers"`
 		Password string   `json:"password"`
 		Region   string   `json:"region"`
 		Tags     []string `json:"tags"`
@@ -100,7 +107,7 @@ func (h *Hub) create(c *client, req request) {
 		return
 	}
 	if p.HostID != c.NetworkID || !validName(p.Name) || !validName(p.World) || p.Capacity < 1 ||
-		len(p.Mode) > 64 || len(p.Region) > 64 || len(p.Tags) > 16 {
+		p.Players != nil && *p.Players < 0 || len(p.Mode) > 64 || len(p.Region) > 64 || len(p.Tags) > 16 {
 		c.fail(req.ReqID, "INVALID_REQUEST", "Invalid room details or host network ID")
 		return
 	}
@@ -120,11 +127,54 @@ func (h *Hub) create(c *client, req request) {
 		},
 		host: c, guests: make(map[*client]time.Time),
 	}
+	if p.Players != nil {
+		r.reported = true
+		r.reserved = make(map[*client]bool)
+		r.info.Players = *p.Players
+	}
 	h.rooms[r.info.ID] = r
 	c.room = r
 	r.refreshOccupancy()
 	c.send("room.created", req.ReqID, fields{"roomId": r.info.ID, "room": r.info})
 	h.broadcast(fields{"op": "upsert", "roomId": r.info.ID, "room": r.info})
+}
+
+func (h *Hub) updateRoom(c *client, req request) {
+	var p struct {
+		RoomID   string   `json:"roomId"`
+		World    string   `json:"worldName"`
+		Mode     string   `json:"gameMode"`
+		Players  *int     `json:"currentPlayers"`
+		Capacity int      `json:"maxPlayers"`
+		Peers    []uint64 `json:"connectedPeers"`
+	}
+	if !decode(c, req, &p) {
+		return
+	}
+	r := c.room
+	if r == nil || r.host != c || r.info.ID != p.RoomID || !r.reported || !validName(p.World) ||
+		len(p.Mode) > 64 || p.Players == nil || *p.Players < 0 || p.Capacity < 1 {
+		c.fail(req.ReqID, "INVALID_REQUEST", "Expected the host's current world details")
+		return
+	}
+	r.info.World, r.info.Mode = p.World, p.Mode
+	r.info.Players, r.info.Capacity = *p.Players, p.Capacity
+	for guest := range r.guests {
+		if slices.Contains(p.Peers, guest.NetworkID) {
+			delete(r.reserved, guest)
+		} else if !r.reserved[guest] {
+			h.removeGuest(r, guest)
+		}
+	}
+	h.publish(r)
+}
+
+func (h *Hub) removeGuest(r *room, guest *client) {
+	guest.room = nil
+	delete(r.guests, guest)
+	delete(r.reserved, guest)
+	guest.send("room.left", "", fields{"roomId": r.info.ID})
+	r.host.send("room.peer_left", "", fields{"roomId": r.info.ID, "guestNetherNetId": guest.NetworkID})
 }
 
 func (h *Hub) join(c *client, req request) {
@@ -146,12 +196,12 @@ func (h *Hub) join(c *client, req request) {
 		c.fail(req.ReqID, "INVALID_REQUEST", "Guest ID must match hello")
 	case p.Protocol != c.Protocol || c.Protocol != r.info.Protocol:
 		c.fail(req.ReqID, "PROTOCOL_MISMATCH", "Game protocol versions differ")
-	case c.room == nil && r.info.Players >= r.info.Capacity:
+	case c.room == nil && r.info.State == "full":
 		c.fail(req.ReqID, "ROOM_FULL", "Room is full")
 	default:
 		ttl := int(grantTTL.Seconds())
 		if !r.host.send("room.peer_authorized", "", fields{
-			"roomId": r.info.ID, "guestNetherNetId": c.NetworkID, "guestName": c.Name, "iceServers": h.ice, "ttlSec": ttl,
+			"roomId": r.info.ID, "guestNetherNetId": c.NetworkID, "guestName": c.Name, "iceServers": h.iceServers(r.host), "ttlSec": ttl,
 		}) {
 			c.fail(req.ReqID, "ROOM_NOT_FOUND", "Host disconnected")
 			return
@@ -159,9 +209,12 @@ func (h *Hub) join(c *client, req request) {
 		newMember := c.room == nil
 		c.room = r
 		r.guests[c] = time.Now().Add(grantTTL)
+		if r.reported && newMember {
+			r.reserved[c] = true
+		}
 		c.send("room.join_approved", req.ReqID, fields{
 			"roomId": r.info.ID, "hostNetherNetId": r.host.NetworkID, "roomName": r.info.Name,
-			"worldName": r.info.World, "iceServers": h.ice, "ttlSec": ttl,
+			"worldName": r.info.World, "iceServers": h.iceServers(c), "ttlSec": ttl,
 		})
 		if newMember {
 			h.publish(r)
@@ -194,14 +247,17 @@ func (h *Hub) bindGuest(c *client, req request) {
 		return
 	}
 	if p.ID != c.NetworkID {
-		r.host.send("room.peer_left", "", fields{"roomId": p.RoomID, "guestNetherNetId": c.NetworkID})
+		if !r.host.send("room.peer_left", "", fields{"roomId": p.RoomID, "guestNetherNetId": c.NetworkID}) ||
+			!r.host.send("room.peer_authorized", "", fields{
+				"roomId": p.RoomID, "guestNetherNetId": p.ID, "guestName": c.Name, "iceServers": h.iceServers(r.host),
+				"ttlSec": int((remaining + time.Second - 1) / time.Second),
+			}) {
+			c.fail(req.ReqID, "ROOM_NOT_FOUND", "Host disconnected")
+			return
+		}
 		delete(h.peers, c.NetworkID)
 		c.NetworkID = p.ID
 		h.peers[p.ID] = c
-		r.host.send("room.peer_authorized", "", fields{
-			"roomId": p.RoomID, "guestNetherNetId": p.ID, "guestName": c.Name, "iceServers": h.ice,
-			"ttlSec": int((remaining + time.Second - 1) / time.Second),
-		})
 	}
 	c.send("room.guest_bound", req.ReqID, fields{"roomId": p.RoomID, "guestNetherNetId": p.ID})
 }
@@ -245,6 +301,7 @@ func (h *Hub) leave(c *client) {
 		return
 	}
 	delete(r.guests, c)
+	delete(r.reserved, c)
 	r.host.send("room.peer_left", "", fields{"roomId": r.info.ID, "guestNetherNetId": c.NetworkID})
 	h.publish(r)
 }

@@ -49,6 +49,8 @@
     "lobby.handshake_rejected": "大厅服务器拒绝握手，错误码：{}",
     "lobby.retry": "连接大厅服务器 {} 失败：{}，{} 毫秒后重试",
     "lobby.error": "大厅请求失败：{}",
+    "lobby.invalid_frame": "已跳过格式异常的大厅消息：{}",
+    "lobby.need_announcement": "世界尚未公布多人游戏信息，请稍后再创建房间。",
     "lobby.room": "已进入大厅房间 {}",
     "lobby.join_world": "正在连接世界“{}”，房主 NetherNet ID 为 {}。",
     "lobby.update_server": "大厅服务端版本过旧，无法绑定游戏连接。请管理员更新 bedlink-server 后重试。",

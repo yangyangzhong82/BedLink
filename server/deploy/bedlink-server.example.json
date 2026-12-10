@@ -1,0 +1,12 @@
+{
+    "listen": "127.0.0.1:8080",
+    "stunServers": ["stun:turn.example.org:3478"],
+    "turn": {
+        "urls": [
+            "turn:turn.example.org:3478?transport=udp",
+            "turn:turn.example.org:3478?transport=tcp"
+        ],
+        "staticAuthSecret": "REPLACE_WITH_YOUR_RANDOM_SECRET",
+        "ttlSec": 600
+    }
+}
