@@ -11,16 +11,21 @@ import (
 )
 
 type config struct {
-	Listen      string      `json:"listen"`
-	StunServers []string    `json:"stunServers"`
-	TURN        turn.Config `json:"turn"`
+	Listen         string      `json:"listen"`
+	StunServers    []string    `json:"stunServers"`
+	AllowedOrigins []string    `json:"allowedOrigins"`
+	LogLevel       string      `json:"logLevel"`
+	EnableMetrics  bool        `json:"enableMetrics"`
+	TURN           turn.Config `json:"turn"`
 }
 
 func loadConfig(path string) (config, error) {
 	cfg := config{
-		Listen:      "127.0.0.1:8080",
-		StunServers: []string{"stun:stun.cloudflare.com:3478"},
-		TURN:        turn.Config{URLs: []string{}, TTLSec: 600},
+		Listen:         "127.0.0.1:8080",
+		StunServers:    []string{"stun:stun.cloudflare.com:3478"},
+		AllowedOrigins: []string{},
+		LogLevel:       "info",
+		TURN:           turn.Config{URLs: []string{}, TTLSec: 600},
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

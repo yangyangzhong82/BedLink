@@ -1,6 +1,9 @@
 {
     "listen": "127.0.0.1:8080",
     "stunServers": ["stun:turn.example.org:3478"],
+    "allowedOrigins": [],
+    "logLevel": "info",
+    "enableMetrics": false,
     "turn": {
         "urls": [
             "turn:turn.example.org:3478?transport=udp",

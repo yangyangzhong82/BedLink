@@ -1,8 +1,12 @@
 package lobby
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +23,8 @@ const (
 	heartbeat = 5 * time.Second
 	grantTTL  = 10 * time.Minute
 	maxSignal = 64 * 1024
+
+	shutdownReason = "server_shutdown"
 )
 
 type fields = map[string]any
@@ -45,18 +51,24 @@ type identity struct {
 
 type client struct {
 	identity
-	sessionID string
-	conn      *websocket.Conn
-	out       chan message
-	done      chan struct{}
-	once      sync.Once
-	room      *room
-	lobbyRTT  *int64
+	sessionID  string
+	conn       *websocket.Conn
+	out        chan message
+	done       chan struct{}
+	once       sync.Once
+	logger     *slog.Logger
+	stopReason string
+	room       *room
+	lobbyRTT   *int64
 }
 
-func (c *client) stop() {
+func (c *client) stop(reason string) {
 	c.once.Do(func() {
+		c.stopReason = reason
 		close(c.done)
+		if reason == shutdownReason {
+			c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "Server shutting down"), time.Now().Add(time.Second))
+		}
 		c.conn.Close()
 	})
 }
@@ -72,17 +84,17 @@ func (c *client) send(kind, reqID string, payload any) bool {
 	case c.out <- message{kind, reqID, time.Now().UnixMilli(), payload}:
 		return true
 	default:
-		c.stop()
+		c.stop("slow_client")
 		return false
 	}
 }
 
 func (c *client) fail(reqID, code, details string) {
+	c.logger.Warn("request rejected", "network_id", c.NetworkID, "reason", code, "detail", details)
 	c.send("error", reqID, fields{"code": code, "message": details})
 }
 
 func (c *client) writeLoop() {
-	defer c.stop()
 	for {
 		select {
 		case <-c.done:
@@ -90,6 +102,7 @@ func (c *client) writeLoop() {
 		case msg := <-c.out:
 			c.conn.SetWriteDeadline(time.Now().Add(heartbeat))
 			if err := c.conn.WriteJSON(msg); err != nil {
+				c.stop("write_error")
 				return
 			}
 		}
@@ -97,13 +110,22 @@ func (c *client) writeLoop() {
 }
 
 type Hub struct {
-	mu       sync.Mutex
-	peers    map[uint64]*client
-	rooms    map[string]*room
-	stun     []string
-	ice      []turn.ICEServer
-	turn     *turn.CredentialIssuer
-	upgrader websocket.Upgrader
+	mu             sync.Mutex
+	peers          map[uint64]*client
+	rooms          map[string]*room
+	stun           []string
+	ice            []turn.ICEServer
+	turn           *turn.CredentialIssuer
+	upgrader       websocket.Upgrader
+	logger         *slog.Logger
+	connections    sync.WaitGroup
+	shutdown       context.Context
+	cancelShutdown context.CancelFunc
+}
+
+type Options struct {
+	AllowedOrigins []string
+	Logger         *slog.Logger
 }
 
 func New(stun []string) *Hub {
@@ -111,11 +133,51 @@ func New(stun []string) *Hub {
 }
 
 func NewWithTURN(stun []string, issuer *turn.CredentialIssuer) *Hub {
+	h, _ := NewWithOptions(stun, issuer, Options{})
+	return h
+}
+
+func NewWithOptions(stun []string, issuer *turn.CredentialIssuer, opts Options) (*Hub, error) {
+	checkOrigin, err := originPolicy(opts.AllowedOrigins)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
 	ice := []turn.ICEServer{}
 	for _, url := range stun {
 		ice = append(ice, turn.ICEServer{URLs: []string{url}})
 	}
-	return &Hub{peers: make(map[uint64]*client), rooms: make(map[string]*room), stun: stun, ice: ice, turn: issuer}
+	shutdown, cancel := context.WithCancel(context.Background())
+	return &Hub{
+		peers: make(map[uint64]*client), rooms: make(map[string]*room), stun: stun, ice: ice, turn: issuer,
+		upgrader: websocket.Upgrader{HandshakeTimeout: heartbeat, CheckOrigin: checkOrigin}, logger: opts.Logger,
+		shutdown: shutdown, cancelShutdown: cancel,
+	}, nil
+}
+
+func (h *Hub) Counts() (online, rooms int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.peers), len(h.rooms)
+}
+
+func (h *Hub) ShuttingDown() bool {
+	return h.shutdown.Err() != nil
+}
+
+// Shutdown 拒绝新连接，返回在现有连接完成清理后关闭的通道。
+func (h *Hub) Shutdown() <-chan struct{} {
+	h.mu.Lock()
+	h.cancelShutdown()
+	h.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		h.connections.Wait()
+		close(done)
+	}()
+	return done
 }
 
 func (h *Hub) iceServers(c *client) []turn.ICEServer {
@@ -127,21 +189,51 @@ func (h *Hub) iceServers(c *client) []turn.ICEServer {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
+	logger := h.logger.With("remote_addr", r.RemoteAddr)
+	h.mu.Lock()
+	if h.ShuttingDown() {
+		h.mu.Unlock()
+		logger.Warn("websocket upgrade rejected", "reason", shutdownReason)
+		http.Error(w, "Server shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	c := &client{conn: conn, out: make(chan message, 64), done: make(chan struct{})}
+	h.connections.Add(1)
+	h.mu.Unlock()
+	defer h.connections.Done()
+
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		logger.Warn("websocket upgrade rejected", "reason", err.Error())
+		return
+	}
+	c := &client{conn: conn, out: make(chan message, 64), done: make(chan struct{}), logger: logger}
+	cancelClose := context.AfterFunc(h.shutdown, func() {
+		c.stop(shutdownReason)
+	})
+	defer cancelClose()
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		c.writeLoop()
+	}()
+	logger.Debug("websocket connected")
+	reason := "read_error"
+	closeCode := 0
 	defer func() {
-		c.stop()
+		c.stop(reason)
+		<-writerDone
 		h.mu.Lock()
-		defer h.mu.Unlock()
 		if h.peers[c.NetworkID] == c {
 			delete(h.peers, c.NetworkID)
-			h.leave(c)
+			h.leave(c, c.stopReason)
 		}
+		h.mu.Unlock()
+		attrs := []any{"network_id", c.NetworkID, "reason", c.stopReason}
+		if closeCode != 0 {
+			attrs = append(attrs, "websocket_close_code", closeCode)
+		}
+		logger.Info("websocket disconnected", attrs...)
 	}()
-	go c.writeLoop()
 	// 控制帧在网络层应答，测量不受游戏主循环轮询间隔影响。
 	var lastProbe time.Time
 	var probeID string
@@ -168,6 +260,18 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conn.SetReadDeadline(time.Now().Add(3 * heartbeat))
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
+			var closed *websocket.CloseError
+			var networkErr net.Error
+			switch {
+			case errors.As(err, &closed):
+				closeCode = closed.Code
+				reason = "peer_closed"
+				if closed.Code == websocket.CloseAbnormalClosure {
+					reason = "connection_lost"
+				}
+			case errors.As(err, &networkErr) && networkErr.Timeout():
+				reason = "read_timeout"
+			}
 			return
 		}
 		var req request
@@ -183,6 +287,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lastProbe = time.Now()
 			probeID = strconv.FormatInt(lastProbe.UnixNano(), 10)
 			if err := conn.WriteControl(websocket.PingMessage, []byte(probeID), lastProbe.Add(heartbeat)); err != nil {
+				reason = "write_error"
 				return
 			}
 		}
@@ -219,6 +324,7 @@ func (h *Hub) handle(c *client, req request) {
 		c.identity = id
 		c.sessionID = rand.Text()
 		h.peers[id.NetworkID] = c
+		c.logger.Info("lobby session established", "network_id", c.NetworkID)
 		c.send("welcome", req.ReqID, fields{"sessionId": c.sessionID, "heartbeatIntervalMs": heartbeat.Milliseconds(), "stunServers": h.stun, "worldUpdates": true})
 	case "ping":
 		var p struct {
@@ -229,7 +335,7 @@ func (h *Hub) handle(c *client, req request) {
 				expired := false
 				for guest := range r.reserved {
 					if !time.Now().Before(r.guests[guest]) {
-						h.removeGuest(r, guest)
+						h.removeGuest(r, guest, "grant_expired")
 						expired = true
 					}
 				}

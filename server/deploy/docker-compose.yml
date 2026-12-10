@@ -5,6 +5,7 @@ services:
       dockerfile: deploy/Dockerfile
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 15s
     volumes:
       - ./bedlink-server.json:/etc/bedlink/bedlink-server.json:ro
 

@@ -152,6 +152,7 @@ func (h *Hub) create(c *client, req request) {
 	}
 	h.rooms[r.info.ID] = r
 	c.room = r
+	c.logger.Info("room created", "network_id", c.NetworkID, "room_id", r.info.ID)
 	r.refreshOccupancy()
 	c.send("room.created", req.ReqID, fields{"roomId": r.info.ID, "room": r.info})
 	h.broadcast(fields{"op": "upsert", "roomId": r.info.ID, "room": r.info})
@@ -183,16 +184,17 @@ func (h *Hub) updateRoom(c *client, req request) {
 		if slices.Contains(p.Peers, guest.NetworkID) {
 			delete(r.reserved, guest)
 		} else if !r.reserved[guest] {
-			h.removeGuest(r, guest)
+			h.removeGuest(r, guest, "world_update")
 		}
 	}
 	h.publish(r)
 }
 
-func (h *Hub) removeGuest(r *room, guest *client) {
+func (h *Hub) removeGuest(r *room, guest *client, reason string) {
 	guest.room = nil
 	delete(r.guests, guest)
 	delete(r.reserved, guest)
+	guest.logger.Info("room left", "network_id", guest.NetworkID, "room_id", r.info.ID, "reason", reason)
 	guest.send("room.left", "", fields{"roomId": r.info.ID})
 	r.host.send("room.peer_left", "", fields{"roomId": r.info.ID, "guestNetherNetId": guest.NetworkID})
 }
@@ -237,6 +239,7 @@ func (h *Hub) join(c *client, req request) {
 			"worldName": r.info.World, "iceServers": h.iceServers(c), "ttlSec": ttl,
 		})
 		if newMember {
+			c.logger.Info("room joined", "network_id", c.NetworkID, "room_id", r.info.ID, "host_network_id", r.host.NetworkID)
 			h.publish(r)
 		}
 	}
@@ -303,10 +306,10 @@ func (h *Hub) exitRoom(c *client, req request) {
 		reply = "room.closed"
 	}
 	c.send(reply, req.ReqID, fields{"roomId": p.RoomID})
-	h.leave(c)
+	h.leave(c, "requested")
 }
 
-func (h *Hub) leave(c *client) {
+func (h *Hub) leave(c *client, reason string) {
 	r := c.room
 	if r == nil {
 		return
@@ -314,6 +317,7 @@ func (h *Hub) leave(c *client) {
 	c.room = nil
 	if c == r.host {
 		delete(h.rooms, r.info.ID)
+		c.logger.Info("room closed", "network_id", c.NetworkID, "room_id", r.info.ID, "reason", reason)
 		for guest := range r.guests {
 			guest.room = nil
 		}
@@ -322,6 +326,7 @@ func (h *Hub) leave(c *client) {
 	}
 	delete(r.guests, c)
 	delete(r.reserved, c)
+	c.logger.Info("room left", "network_id", c.NetworkID, "room_id", r.info.ID, "reason", reason)
 	r.host.send("room.peer_left", "", fields{"roomId": r.info.ID, "guestNetherNetId": c.NetworkID})
 	h.publish(r)
 }
