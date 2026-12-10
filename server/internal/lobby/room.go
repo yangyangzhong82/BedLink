@@ -2,6 +2,7 @@ package lobby
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -31,13 +32,19 @@ type room struct {
 	// 成员随大厅连接保留，信令授权有独立的过期时间。
 	guests map[*client]time.Time
 	// 有世界人数上报时，仅未进世界的申请需要额外预留名额。
-	reported bool
-	reserved map[*client]bool
+	reported    bool
+	reserved    map[*client]bool
+	updateTimer *time.Timer
 }
 
 func validPlayerNames(names []string) bool {
+	if len(names) > 1024 {
+		return false
+	}
+	bytes := 0
 	for _, name := range names {
-		if !validName(name) {
+		bytes += len(name)
+		if bytes > 32*1024 || !validName(name) {
 			return false
 		}
 	}
@@ -67,7 +74,8 @@ func (h *Hub) publish(r *room) {
 
 func (h *Hub) list(c *client, req request) {
 	var p struct {
-		Filter struct {
+		Chunked bool `json:"chunked"`
+		Filter  struct {
 			Protocol int    `json:"protocolVersion"`
 			Keyword  string `json:"keyword"`
 			Region   string `json:"region"`
@@ -87,7 +95,59 @@ func (h *Hub) list(c *client, req request) {
 			rooms = append(rooms, info)
 		}
 	}
-	c.send("room.snapshot", req.ReqID, fields{"rooms": rooms})
+	c.send("room.snapshot", req.ReqID, roomSnapshot{rooms, p.Chunked})
+}
+
+type roomSnapshot struct {
+	rooms   []summary
+	chunked bool
+}
+
+// 整份快照占一个队列位置，由写协程连续发送。快照后的实时更新不会插到分页之间。
+func (c *client) writeSnapshot(msg message, snapshot roomSnapshot) error {
+	const pageRooms = 64
+	pageBytes := 256 * 1024
+	if !snapshot.chunked {
+		pageBytes = 960 * 1024 // 给旧客户端的 1 MiB 帧预留信封空间。
+	}
+	page := make([]json.RawMessage, 0, pageRooms)
+	size := 0
+	first := true
+	flush := func() error {
+		msg.Payload = fields{"rooms": page, "append": !first}
+		if err := c.writeMessage(msg); err != nil {
+			return err
+		}
+		first = false
+		page = page[:0]
+		size = 0
+		return nil
+	}
+	for _, room := range snapshot.rooms {
+		raw, err := json.Marshal(room)
+		if err != nil {
+			return err
+		}
+		if len(page) > 0 && (size+len(raw)+1 > pageBytes || snapshot.chunked && len(page) == pageRooms) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if !first && !snapshot.chunked {
+			// 旧客户端认识增量消息，但会用每个 room.snapshot 替换整个列表。
+			delta := message{"room.delta", "", msg.Time, fields{"op": "upsert", "roomId": room.ID, "room": raw}}
+			if err := c.writeMessage(delta); err != nil {
+				return err
+			}
+			continue
+		}
+		page = append(page, raw)
+		size += len(raw) + 1
+	}
+	if first || len(page) > 0 {
+		return flush()
+	}
+	return nil
 }
 
 func (h *Hub) create(c *client, req request) {
@@ -177,17 +237,37 @@ func (h *Hub) updateRoom(c *client, req request) {
 		c.fail(req.ReqID, "INVALID_REQUEST", "Expected the host's current world details")
 		return
 	}
+	changed := r.info.World != p.World || r.info.Mode != p.Mode || r.info.Players != *p.Players ||
+		r.info.Capacity != p.Capacity || !slices.Equal(r.info.PlayerNames, p.PlayerNames)
 	r.info.World, r.info.Mode = p.World, p.Mode
 	r.info.Players, r.info.Capacity = *p.Players, p.Capacity
 	r.info.PlayerNames = p.PlayerNames
+	connected := make(map[uint64]struct{}, len(p.Peers))
+	for _, id := range p.Peers {
+		connected[id] = struct{}{}
+	}
 	for guest := range r.guests {
-		if slices.Contains(p.Peers, guest.NetworkID) {
+		if _, ok := connected[guest.NetworkID]; ok {
+			changed = changed || r.reserved[guest]
 			delete(r.reserved, guest)
 		} else if !r.reserved[guest] {
 			h.removeGuest(r, guest, "world_update")
 		}
 	}
-	h.publish(r)
+	if changed {
+		// 容量立即生效，展示更新合并到同一个短窗口。
+		r.refreshOccupancy()
+		if r.updateTimer == nil {
+			r.updateTimer = time.AfterFunc(500*time.Millisecond, func() {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				r.updateTimer = nil
+				if r.host.room == r {
+					h.publish(r)
+				}
+			})
+		}
+	}
 }
 
 func (h *Hub) removeGuest(r *room, guest *client, reason string) {
@@ -316,6 +396,9 @@ func (h *Hub) leave(c *client, reason string) {
 	}
 	c.room = nil
 	if c == r.host {
+		if r.updateTimer != nil {
+			r.updateTimer.Stop()
+		}
 		delete(h.rooms, r.info.ID)
 		c.logger.Info("room closed", "network_id", c.NetworkID, "room_id", r.info.ID, "reason", reason)
 		for guest := range r.guests {

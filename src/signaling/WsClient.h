@@ -1,6 +1,5 @@
 #pragma once
 
-#include <deque>
 #include <memory>
 #include <string>
 
@@ -13,7 +12,8 @@ public:
     ~WsClient();
 
     bool send(std::string message);
-    bool poll(std::deque<std::string>& received);
+    bool poll();
+    bool popReceived(std::string& message);
     bool connected() const;
 
 private:

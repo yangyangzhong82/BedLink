@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,8 @@ type client struct {
 	stopReason string
 	room       *room
 	lobbyRTT   *int64
+	ice        []turn.ICEServer
+	iceRefresh time.Time
 }
 
 func (c *client) stop(reason string) {
@@ -100,13 +103,23 @@ func (c *client) writeLoop() {
 		case <-c.done:
 			return
 		case msg := <-c.out:
-			c.conn.SetWriteDeadline(time.Now().Add(heartbeat))
-			if err := c.conn.WriteJSON(msg); err != nil {
+			var err error
+			if snapshot, ok := msg.Payload.(roomSnapshot); ok {
+				err = c.writeSnapshot(msg, snapshot)
+			} else {
+				err = c.writeMessage(msg)
+			}
+			if err != nil {
 				c.stop("write_error")
 				return
 			}
 		}
 	}
+}
+
+func (c *client) writeMessage(msg message) error {
+	c.conn.SetWriteDeadline(time.Now().Add(heartbeat))
+	return c.conn.WriteJSON(msg)
 }
 
 type Hub struct {
@@ -116,6 +129,7 @@ type Hub struct {
 	stun           []string
 	ice            []turn.ICEServer
 	turn           *turn.CredentialIssuer
+	turnIssues     tokenBucket
 	upgrader       websocket.Upgrader
 	logger         *slog.Logger
 	connections    sync.WaitGroup
@@ -184,8 +198,17 @@ func (h *Hub) iceServers(c *client) []turn.ICEServer {
 	if h.turn == nil {
 		return h.ice
 	}
-	servers := append([]turn.ICEServer{}, h.ice...)
-	return append(servers, h.turn.Issue(c.sessionID))
+	now := time.Now()
+	if now.Before(c.iceRefresh) {
+		return c.ice
+	}
+	if !h.turnIssues.allow(now, 2, 64, 1) {
+		return h.ice
+	}
+	relay, refresh := h.turn.Issue(c.sessionID, now)
+	c.ice = append(slices.Clone(h.ice), relay)
+	c.iceRefresh = refresh
+	return c.ice
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +279,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	// 给 JSON 转义后的 64 KiB 信令留出空间。
 	conn.SetReadLimit(512 * 1024)
+	var limits requestLimits
 	for {
 		conn.SetReadDeadline(time.Now().Add(3 * heartbeat))
 		kind, data, err := conn.ReadMessage()
@@ -274,11 +298,20 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		now := time.Now()
+		if !limits.frames.allow(now, 64, 96, 1) || !limits.bytes.allow(now, 512*1024, 1024*1024, float64(len(data))) {
+			reason = "rate_limited"
+			return
+		}
 		var req request
 		if kind != websocket.TextMessage || !utf8.Valid(data) || json.Unmarshal(data, &req) != nil ||
 			len(req.ReqID) > 128 || len(req.Payload) == 0 || req.Payload[0] != '{' {
 			c.fail("", "INVALID_REQUEST", "Expected a JSON text envelope with an object payload")
 			continue
+		}
+		if !limits.allowRequest(now, req.Type) {
+			reason = "rate_limited"
+			return
 		}
 		h.mu.Lock()
 		h.handle(c, req)

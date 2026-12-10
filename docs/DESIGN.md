@@ -173,8 +173,8 @@ server/
 | S → C | `welcome` | `sessionId`, `heartbeatIntervalMs`, `stunServers[]` | 握手成功并下发心跳间隔与 STUN |
 | C → S | `ping` | `clientTs` | 心跳保活 |
 | S → C | `pong` | `clientTs`, `serverTs` | 心跳响应 |
-| C → S | `room.list` | `filter?: { protocolVersion?, keyword?, region? }` | 拉取房间快照 |
-| S → C | `room.snapshot` | `rooms[]` | 当前房间摘要列表（不含 `hostNetherNetId`） |
+| C → S | `room.list` | `chunked?`, `filter?: { protocolVersion?, keyword?, region? }` | 设置 `chunked: true` 后可接收多页快照，每页最多 64 个房间，房间数据最多 256 KiB |
+| S → C | `room.snapshot` | `rooms[]`, `append?` | 首页替换列表，`append: true` 的后续页追加。旧客户端接收单页快照，超出首帧预算的房间通过 `room.delta` 补齐 |
 | S → C | `room.delta` | `op: "upsert" / "remove"`, `roomId`, `room?` | 房间变更广播 |
 | C → S | `room.create` | `roomName`, `worldName`, `maxPlayers`, `hostNetherNetId`, `gameMode?`, `region?`, `tags?`, `password?` | 建房（仅允许空密码，单会话限 1 个房间） |
 | S → C | `room.created` | `roomId`, `room` | 建房确认 |
@@ -208,11 +208,10 @@ server/
 - 仅支持公开无密码房间，不支持房主踢人。
 - 房间人数按大厅已获准且在线的客机连接计算，尚未同步游戏内实际玩家人数。
 - OreUI 注入依赖世界页与设置页的语义组件结构，结构发生较大变化时对应页面会单独记录不支持日志；F8 与 `/bedlink` 命令提供独立回退入口。
-- TURN 凭据暂无会话内自动续签；服务端暂未加入请求限流。
+- TURN 凭据暂无后台自动续签。签发配额用尽时只下发公共 STUN。
 
 **后续方向**：
 
 - 支持密码房间（服务端哈希校验）与房主管理面板（查看/踢出客机）。
 - 接入 `NetherNetServerLocator` 同步世界元数据与游戏内实时人数。
-- 服务端补齐按 IP / Session 的请求限流。
 - 跟踪新版本 OreUI 组件结构变化，补充新的语义锚点。

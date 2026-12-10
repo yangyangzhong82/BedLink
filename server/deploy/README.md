@@ -6,7 +6,7 @@
 
 1. 将 `bedlink-server.example.json` 复制为同目录的 `bedlink-server.json`。
 2. 将 `bedlink-server.json` 和 `turnserver.conf` 中的 `turn.example.org` 改为你的 TURN 节点域名，并解析到节点公网 IP。
-3. 生成随机共享密钥（如 `openssl rand -hex 32`），替换两处 `REPLACE_WITH_YOUR_RANDOM_SECRET` 为同一值。密钥仅保存在服务端与 coturn，不会下发给客户端。
+3. 生成随机共享密钥（如 `openssl rand -hex 32`），替换大厅配置中的 `REPLACE_WITH_YOUR_RANDOM_SECRET`，并在 coturn 配置中取消 `static-auth-secret=` 的注释，填入同一密钥。
 4. 若节点位于 NAT 后，取消注释并填写 `turnserver.conf` 中的 `external-ip=公网IP/内网IP`，配置对应端口映射。
 5. 放行防火墙端口：TCP/UDP `3478` 与 UDP `49160–49200`（TCP 3478 用于客户端 TCP 连 TURN，UDP 范围用于媒体/数据中继）。
 6. 在本目录执行：
@@ -21,6 +21,8 @@ docker compose up -d --build
 - **TURN 协议**：`turn.urls` 支持多个 `turn:` / `turns:` 地址。若使用 `turns:`，需自行在 `turnserver.conf` 配置证书、启用 TLS 并放行对应端口。
 - **凭据有效期**：入房授权时按会话签发临时凭据（`过期时间戳:会话ID` + Base64 HMAC-SHA1），`ttlSec` 默认 `600` 秒（可配 `1–86400` 秒）。当前不支持会话内自动续签，长时中继建议适当调大，且需保证大厅与 coturn 系统时间同步。
 - **仅用 STUN（关闭 TURN）**：将 `turn.urls` 设为 `[]`、`turn.staticAuthSecret` 设为 `""` 即可。STUN 仅辅助直连，TURN 会在无法直连时转发游戏数据并消耗中继带宽。
+
+大厅在凭据接近到期前复用同一会话的 TURN 凭据。整个大厅最多突发签发 64 份，之后每秒补充 2 份。配额用尽时，新申请先使用 STUN 直连。coturn 模板将单会话和实例总带宽分别设为 1 MB/s 和 10 MB/s，可以按节点容量调整。
 
 ## Nginx 反向代理
 

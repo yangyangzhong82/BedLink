@@ -1,4 +1,6 @@
-# 替换域名和证书路径后，将此 server 块加载到同机 Nginx 的 http 配置中。
+# 将限流区域和 server 块一起放在 http 配置中。
+limit_req_zone $binary_remote_addr zone=bedlink_upgrade:1m rate=2r/s;
+
 server {
     listen 443 ssl;
     server_name lobby.example.org;
@@ -7,6 +9,8 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/lobby.example.org/privkey.pem;
 
     location = /ws {
+        limit_req zone=bedlink_upgrade burst=12 nodelay;
+        limit_req_status 429;
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;

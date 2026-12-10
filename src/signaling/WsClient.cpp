@@ -5,6 +5,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <chrono>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
 
@@ -130,7 +131,7 @@ bool WsClient::send(std::string message) {
     return true;
 }
 
-bool WsClient::poll(std::deque<std::string>& received) {
+bool WsClient::poll() {
     auto& s = *mImpl;
     if (s.connecting) {
         if (s.connecting.Status() == AsyncStatus::Started) {
@@ -152,8 +153,16 @@ bool WsClient::poll(std::deque<std::string>& received) {
     if (s.frames->closed) return false;
     if (s.frames->writing && Clock::now() >= s.frames->writeDeadline)
         throw std::runtime_error("WebSocket write timed out after 5 seconds");
-    received.swap(s.frames->incoming);
-    s.frames->incomingBytes = 0;
+    return true;
+}
+
+bool WsClient::popReceived(std::string& message) {
+    auto& frames = *mImpl->frames;
+    std::lock_guard lock(frames.mutex);
+    if (frames.closed || frames.incoming.empty()) return false;
+    frames.incomingBytes -= frames.incoming.front().size();
+    message = std::move(frames.incoming.front());
+    frames.incoming.pop_front();
     return true;
 }
 

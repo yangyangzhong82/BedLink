@@ -228,7 +228,7 @@ struct Lobby {
             retry     = base;
             ready     = true;
             serverError.clear();
-            send("room.list", Json::object(), "list");
+            send("room.list", {{"chunked", true}}, "list");
             logger.info(tr(
                 "lobby.connected_detail",
                 localId,
@@ -246,7 +246,11 @@ struct Lobby {
                 item.at("roomName").get_ref<std::string const&>();
                 snapshot[item.at("roomId").get<std::string>()] = item;
             }
-            rooms.swap(snapshot);
+            if (p.value("append", false)) {
+                rooms.merge(snapshot);
+            } else {
+                rooms.swap(snapshot);
+            }
         } else if (type == "room.delta") {
             auto id = p.at("roomId").get<std::string>();
             if (p.at("op") == "remove") {
@@ -345,13 +349,18 @@ struct Lobby {
             logger.info(tr("lobby.hello_queued", gameVersion, version ? version->to_string() : "", protocol));
             deadline = now + 15s;
         }
-        std::deque<std::string> incoming;
-        if (!socket->poll(incoming)) throw std::runtime_error("WebSocket closed by remote server");
+        if (!socket->poll()) throw std::runtime_error("WebSocket closed by remote server");
         if (socket->connected() && !connectionLogged) {
             connectionLogged = true;
             logger.info(tr("lobby.websocket_open"));
         }
-        for (auto const& msg : incoming) receiveFrame(msg);
+        // 在消息之间检查预算，未处理的消息保留在原有的限量 FIFO 中。
+        auto receiveUntil = Clock::now() + 2ms;
+        std::string msg;
+        for (int count = 0; count < 16 && socket->popReceived(msg); ++count) {
+            receiveFrame(msg);
+            if (Clock::now() >= receiveUntil) break;
+        }
         if (host && pending.empty()) {
             if (hosting != localId) {
                 send("room.close", {{"roomId", room}}, "leave");
