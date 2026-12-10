@@ -2,12 +2,16 @@
 const bedlinkPage = (() => {
     const { path, labels } = __BEDLINK_OPTIONS__;
     let serial = 0;
+    function encodeAction(action) {
+        const bytes = new TextEncoder().encode(JSON.stringify(action));
+        let binary = "";
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
     function request(action, ticket = "") {
-        const encoded = action ? encodeURIComponent(JSON.stringify(action)).replace(/%([0-9a-f]{2})|./gi,
-            (c, escaped) => escaped || c.charCodeAt(0).toString(16).padStart(2, "0")) : "";
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
-            const file = action ? "act-" + encoded : "state-" + ticket;
+            const file = action ? "act-b64-" + encodeAction(action) : "state-" + ticket;
             xhr.open("GET", path + file + "." + Date.now() + "-" + (++serial) + ".json", true);
             xhr.timeout = 5000;
             xhr.onload = () => {
@@ -39,9 +43,11 @@ const bedlinkPage = (() => {
             mounted.current = true;
             let timer;
             async function update() {
+                let status = "offline";
                 try {
                     const next = await request(null, pending.current);
                     if (!mounted.current) return;
+                    status = next.status;
                     setState(next);
                     if (settingsOnly && !settingsInitialized.current) {
                         settingsInitialized.current = true;
@@ -57,7 +63,7 @@ const bedlinkPage = (() => {
                 } catch (error) {
                     if (mounted.current) setNotice(String(error));
                 }
-                if (mounted.current) timer = setTimeout(update, 750);
+                if (mounted.current) timer = setTimeout(update, pending.current ? 200 : status === "online" ? 1000 : 2000);
             }
             update();
             return () => { mounted.current = false; clearTimeout(timer); };
@@ -133,9 +139,11 @@ const bedlinkPage = (() => {
             mounted.current = true;
             let timer;
             async function update() {
+                let status = "offline";
                 try {
                     const next = await request(null, pending.current);
                     if (!mounted.current) return;
+                    status = next.status;
                     setState(next);
                     if (pending.current && next.result && next.result.id === pending.current) {
                         pending.current = "";
@@ -145,7 +153,7 @@ const bedlinkPage = (() => {
                 } catch (error) {
                     if (mounted.current) setNotice(String(error));
                 }
-                if (mounted.current) timer = setTimeout(update, 750);
+                if (mounted.current) timer = setTimeout(update, pending.current ? 200 : status === "online" ? 1000 : 2000);
             }
             update();
             return () => { mounted.current = false; clearTimeout(timer); };
@@ -200,9 +208,7 @@ const bedlinkPage = (() => {
 
     return {
         title: labels.title,
-        settingsTitle: labels.settings_entry,
-        labels: Object.assign(labels, { settings_entry: labels.create_room }),
-        SettingsPanel: props => props.react.createElement(Panel, Object.assign({}, props, { settingsOnly: true })),
+        labels,
         Panel,
         SettingsCreatePanel
     };

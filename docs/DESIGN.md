@@ -65,7 +65,8 @@ src/
 │   ├── WsClient.h/.cpp         # WinRT MessageWebSocket 异步收发队列
 │   └── LobbyClient.h/.cpp      # 会话状态机、心跳重连、命令、入房与 UI 桥接
 └── ui/
-    ├── LobbyPage.h/.cpp/.js    # OreUI 资源注入与嵌入式 React 大厅/建房页面
+    ├── LobbyPage.h/.cpp/.js    # OreUI 资源 Hook 与嵌入式 React 大厅/建房页面
+    ├── OreUIInjection.h/.cpp   # 独立、可回归检查的语义锚点变换
     └── LobbySettings.h/.cpp/.rc# 独立线程 Win32 快捷设置弹窗
 ```
 
@@ -80,7 +81,7 @@ src/
 | `ServerNetherNetConnector::$host` / `$disconnect` | 记录或清除本地世界当前托管 ID（`gHostingId`） |
 | `ClientNetherNetConnector::$connect` | 客机建连前核对真实 Transport ID，必要时触发 `room.bind_guest` 并迁移中继配置 |
 | `ClientInstance::$update` | 主客户端每 50ms 驱动一次 `Lobby::tick()`，并在主线程发起入房调用 |
-| `OreUI::HybridResourceHandler::$onResourceRequest` | 拦截 `1.26.60.05` 菜单 JS 注入入口，并响应 `/hbui/bedlink-<hex>/*.json` 虚拟请求 |
+| `OreUI::HybridResourceHandler::$onResourceRequest` | 扫描菜单 JS 的 OreUI 语义组件结构并分别注入世界页、设置页入口，同时响应 `/hbui/bedlink-<random>/*.json` 虚拟请求 |
 
 订阅的 LeviLamina 事件：
 
@@ -109,9 +110,10 @@ src/
 ### 3.5 UI 设计
 
 - **OreUI 注入（`LobbyPage`）**：
-  - 在加载 `index-018f0e6740b840233f22.js` 时注入嵌入式 React 组件 `LobbyPage.js`（作为 Win32 `RCDATA` 打包进 DLL），复用原版按钮、输入框与焦点系统。
+  - 扫描菜单脚本中的 OreUI 路由和组件结构，在匹配到世界页或设置页时注入嵌入式 React 组件 `LobbyPage.js`（作为 Win32 `RCDATA` 打包进 DLL），复用原版按钮、输入框与焦点系统。
+  - 注入变换独立于游戏 API，`scripts/check-oreui-injection.ps1` 用旧版与变量改名 fixture 检查双页、单页、拒绝歧义锚点，并对变换结果执行 JavaScript 语法检查。
   - **游戏 → 世界**页注入“联机大厅”按钮（`Panel`：房间列表、加入/退出、内嵌大厅设置）；**设置**页多人游戏项旁注入“创建联机房间”（`SettingsCreatePanel`：发布房间、查看房号与人数、关闭房间）。
-  - 前后端通过带 128 位随机路径前缀的虚拟资源通信：前端每 750ms 轮询 `/hbui/bedlink-<hex>/state-<ticket>.*.json` 获取状态快照；写操作编码为十六进制 JSON 请求 `/hbui/bedlink-<hex>/act-<hex>.*.json`，C++ 侧投递至 `ClientThreadExecutor` 执行并返回结果。
+  - 前后端通过带 128 位随机路径前缀的虚拟资源通信：前端根据连接状态自适应轮询 `/hbui/bedlink-<random>/state-<ticket>.*.json` 获取状态快照；写操作编码为 URL-safe Base64 JSON 请求 `/hbui/bedlink-<random>/act-b64-<payload>.*.json`，C++ 侧同时兼容旧十六进制请求并投递至 `ClientThreadExecutor` 执行。
   - 若游戏更新导致脚本锚点不匹配，自动放弃注入并记录警告，不影响基础功能。
 - **Win32 快捷设置（`LobbySettings`）**：独立 STA 线程运行原生对话框（`LobbySettings.rc`），点击保存后投递到客户端线程调用 `applyLobbySettings` 持久化配置并立即触发重连。
 
@@ -205,7 +207,7 @@ server/
 - 模组包装的 Transport deleter 和 `RoutedSignaling` 由游戏对象持有，不支持运行时热卸载（`Entry::unload()` 返回 `false`）。
 - 仅支持公开无密码房间，不支持房主踢人。
 - 房间人数按大厅已获准且在线的客机连接计算，尚未同步游戏内实际玩家人数。
-- OreUI 注入依赖 Bedrock `1.26.60.05` 的前端 bundle 锚点，游戏更新后需同步适配。
+- OreUI 注入依赖世界页与设置页的语义组件结构，结构发生较大变化时对应页面会单独记录不支持日志；F8 与 `/bedlink` 命令提供独立回退入口。
 - TURN 凭据暂无会话内自动续签；服务端暂未加入请求限流。
 
 **后续方向**：
@@ -213,4 +215,4 @@ server/
 - 支持密码房间（服务端哈希校验）与房主管理面板（查看/踢出客机）。
 - 接入 `NetherNetServerLocator` 同步世界元数据与游戏内实时人数。
 - 服务端补齐按 IP / Session 的请求限流。
-- 跟踪新版本 OreUI 布局变化，或降低前端注入对具体 bundle 哈希的依赖。
+- 跟踪新版本 OreUI 组件结构变化，补充新的语义锚点。

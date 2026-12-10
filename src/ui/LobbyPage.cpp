@@ -8,6 +8,7 @@
 #include "mc/external/gameface/cohtml/IAsyncResourceResponse.h"
 #include "mod/Global.h"
 #include "signaling/LobbyClient.h"
+#include "ui/OreUIInjection.h"
 #include "ui/LobbySettingsResource.h"
 #include <Windows.h>
 #include <atomic>
@@ -25,21 +26,12 @@ namespace {
 using Json     = nlohmann::json;
 using Status   = Gameface::ResourceHandlerStatus;
 using Response = cohtml::IAsyncResourceResponse;
+constexpr std::string_view legacyMenuBundle = "index-018f0e6740b840233f22.js";
 
-// 仅匹配 1.26.60.05 已核对的菜单资源与设置页内容。
-constexpr std::string_view menuBundle = "index-018f0e6740b840233f22.js";
-constexpr std::string_view lobbyComponent = "function sde(){";
-constexpr std::string_view lobbyButtons   = "imgSrc:Hce};l.push(e)}return l";
-constexpr std::string_view lobbyContent   = "return t.createElement(Dce.Provider,{value:a}";
-constexpr std::string_view settingsComponent = "function _ge(){";
-constexpr std::string_view settingsNav =
-    "t.createElement(AR.Column,{wideSize:4,narrowSize:3},t.createElement(mpe,{selectedTab:n,tabs:a}))";
-constexpr std::string_view settingsItem = "function dpe({item:e,selectedTabFacet:n}){";
-constexpr std::string_view settingsSelect = "onSelect:m,narrationText:u";
-constexpr std::string_view settingsLoading = "t.createElement(re,{when:d},t.createElement(az.Component,{title:p}))";
-constexpr std::string_view settingsContent =
-    "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},t.createElement(Bge,{contentContainerRef:r},"
-    "t.createElement(Sge,{selectedTab:n,tabs:a})))";
+bool looksLikeMenuBundle(std::string const& js) {
+    return js.find("createElement") != std::string::npos && js.find("multiplayer") != std::string::npos
+        && (js.find("world") != std::string::npos || js.find("World") != std::string::npos);
+}
 
 struct Page {
     std::string      path, script;
@@ -73,7 +65,6 @@ std::string loadScript(std::string const& path) {
           "offline",
           "connecting",
           "create_room",
-          "settings_entry",
           "room_name",
           "create",
           "room_active",
@@ -117,65 +108,6 @@ struct ScriptResponse final : Response {
     void Finish(Response::Status status) override { downstream.Finish(status); }
 };
 
-bool insertLobbyPage(std::string& js, Page const& p) {
-    auto start = js.find(lobbyComponent);
-    if (start == std::string::npos) return false;
-    auto row = js.find(lobbyButtons, start);
-    auto body = js.find(lobbyContent, start);
-    if (row == std::string::npos || body == std::string::npos || body < row) return false;
-    js.insert(body, "if(bedlinkOpen)return t.createElement(bedlinkPage.Panel,{close:()=>bedlinkShow(false),react:t});");
-    js.insert(
-        row + lobbyButtons.size() - std::string_view("return l").size(),
-        "l.unshift({variant:'secondary',text:bedlinkPage.title,narrationSuffix:bedlinkPage.title,"
-        "onClick:()=>bedlinkShow(true)});"
-    );
-    js.insert(start + lobbyComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
-    js.insert(start, p.script + "\n");
-    return true;
-}
-
-bool insertSettingsPage(std::string& js) {
-    auto item = js.find(settingsItem);
-    auto select = js.find(settingsSelect, item);
-    auto loading = js.find(settingsLoading, item);
-    auto start = js.find(settingsComponent);
-    auto render = js.find("return t.createElement(aQ,", start);
-    auto nav = js.find(settingsNav, render);
-    auto body = js.find(settingsContent, nav);
-    if (!(item < select && select < loading && loading < start && start < render && render < nav && nav < body)
-        || body == std::string::npos) return false;
-
-    js.replace(body, settingsContent.size(),
-        "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},bedlinkOpen?"
-        "t.createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),react:t}):"
-        "t.createElement(Bge,{contentContainerRef:r},t.createElement(Sge,{selectedTab:n,tabs:a})))");
-    js.replace(nav, settingsNav.size(),
-        "t.createElement(AR.Column,{wideSize:4,narrowSize:3},t.createElement(bedlinkSettingsContext.Provider,"
-        "{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
-        "t.createElement(mpe,{selectedTab:bedlinkSelected,tabs:a})))");
-    js.insert(render, "const bedlinkSelected=k(value=>bedlinkOpen?'bedlink-create-room':value,[bedlinkOpen],[n]);");
-    js.insert(start + settingsComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
-    js.insert(loading,
-        "bedlink&&t.createElement(re,{when:bedlinkMultiplayer},t.createElement(XJ.ListItem,"
-        "{value:bedlinkValue,selected:bedlinkActive,onSelect:()=>bedlink.show(true),"
-        "narrationText:bedlinkLabel,inputLegend:a('.inputLegend'),gamepadAlias:cpe+'-bedlink-create-room'},"
-        "t.createElement(XJ.ItemCell,null,t.createElement(spe,{src:b,selected:bedlinkActive,isGrayscale:g,isAccountTab:h})),"
-        "t.createElement(XJ.ItemMain,null,t.createElement(Qd,{type:'body',overflowEllipsis:true},bedlink.label)))),");
-    js.replace(select, settingsSelect.size(),
-        "onSelect:value=>{if(bedlink)bedlink.show(false);m(value)},narrationText:u");
-    js.insert(item + settingsItem.size(),
-        "const bedlink=t.useContext(bedlinkSettingsContext),"
-        "bedlinkValue=Q('bedlink-create-room'),bedlinkLabel=Q(bedlink?bedlink.label:''),"
-        "bedlinkMultiplayer=k(item=>item.value.toLowerCase().replace(/-jsonui$/,'')==='multiplayer',[],[e]),"
-        "bedlinkActive=k(tab=>tab==='bedlink-create-room',[],[n]);");
-    js.insert(item, "const bedlinkSettingsContext=t.createContext(null);");
-    return true;
-}
-
-bool insertPages(std::string& js, Page const& p) {
-    return insertLobbyPage(js, p) && insertSettingsPage(js);
-}
-
 bool writeBytes(Response& response, std::string const& data) {
     if (data.empty()) return true;
     auto* buffer = response.GetSpace(data.size());
@@ -184,7 +116,35 @@ bool writeBytes(Response& response, std::string const& data) {
     return true;
 }
 
-Json decodeAction(std::string_view hex) {
+Json parseActionBytes(std::string const& bytes) {
+    return Json::parse(bytes, nullptr, false);
+}
+
+Json decodeBase64Url(std::string_view encoded) {
+    if (encoded.empty() || encoded.size() > 16384) return nullptr;
+    std::string bytes;
+    bytes.reserve(encoded.size() * 3 / 4);
+    unsigned value = 0;
+    int      bits = 0;
+    for (auto c : encoded) {
+        unsigned digit;
+        if (c >= 'A' && c <= 'Z') digit = static_cast<unsigned>(c - 'A');
+        else if (c >= 'a' && c <= 'z') digit = static_cast<unsigned>(c - 'a' + 26);
+        else if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0' + 52);
+        else if (c == '-' || c == '+') digit = 62;
+        else if (c == '_' || c == '/') digit = 63;
+        else return nullptr;
+        value = (value << 6) | digit;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes.push_back(static_cast<char>((value >> bits) & 0xff));
+        }
+    }
+    return parseActionBytes(bytes);
+}
+
+Json decodeLegacyHex(std::string_view hex) {
     if (hex.empty() || hex.size() % 2 || hex.size() > 16384) return nullptr;
     std::string bytes;
     bytes.reserve(hex.size() / 2);
@@ -195,7 +155,12 @@ Json decodeAction(std::string_view hex) {
         if (ec != std::errc{} || ptr != end) return nullptr;
         bytes.push_back(static_cast<char>(value));
     }
-    return Json::parse(bytes, nullptr, false);
+    return parseActionBytes(bytes);
+}
+
+Json decodeAction(std::string_view encoded) {
+    if (encoded.starts_with("b64-")) return decodeBase64Url(encoded.substr(4));
+    return decodeLegacyHex(encoded);
 }
 
 Json pageRequest(std::shared_ptr<Page> const& p, std::string_view filename) {
@@ -266,17 +231,24 @@ LL_TYPE_INSTANCE_HOOK(
     if (!p || !response.mResponse) return origin(request, response);
     auto&            native = *response.mResponse;
     std::string_view url    = request.mUrl.get();
-    if (url.ends_with(menuBundle) && !request.mRange.get()) {
+    auto query = url.find_first_of("?#");
+    auto resourceUrl = url.substr(0, query);
+    bool const legacyBundle = url.find(legacyMenuBundle) != std::string_view::npos;
+    if ((resourceUrl.ends_with(".js") || legacyBundle) && !request.mRange.get()) {
         ScriptResponse             capture(native);
         Gameface::ResourceResponse wrapped{};
         wrapped.mResponse = &capture;
         auto status       = origin(request, wrapped);
         if (status != Status::Success || capture.bytes.empty()) return status;
-        auto modified = capture.bytes;
-        if (!insertPages(modified, *p)) {
-            logger.warn(tr("page.settings_unsupported"));
-        } else {
-            capture.bytes = std::move(modified);
+        auto injection = oreui::injectPages(std::move(capture.bytes), p->script);
+        capture.bytes = std::move(injection.source);
+        if (injection.worlds || injection.settings) {
+            if (injection.worlds) logger.info(tr("page.world_injected"));
+            if (injection.settings) logger.info(tr("page.settings_injected"));
+        }
+        if (looksLikeMenuBundle(capture.bytes) || legacyBundle) {
+            if (!injection.worlds) logger.warn(tr("page.unsupported"));
+            if (!injection.settings) logger.warn(tr("page.settings_unsupported"));
         }
         return writeBytes(native, capture.bytes) ? Status::Success : Status::Failure;
     }
