@@ -17,6 +17,7 @@ struct WorldAnnouncement {
     std::string name, mode;
     int players, capacity;
     std::vector<uint64_t> peers;
+    std::vector<std::string> playerNames;
     bool operator==(WorldAnnouncement const&) const = default;
 };
 

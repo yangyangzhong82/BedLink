@@ -11,6 +11,9 @@
     // 中心信令服务器 WebSocket 地址（支持 ws:// 或 wss://）。
     "signalingUrl": "wss://lobby.example.com/ws",
 
+    // 大厅显示名（最多 256 个 UTF-8 字节），留空自动使用游戏内玩家名。
+    "displayName": "",
+
     // 是否在游戏启动后自动连接中心服。
     "autoConnect": true,
 

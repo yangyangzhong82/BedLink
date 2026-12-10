@@ -20,6 +20,7 @@
 #include "mc/client/events/PlayerJoinWorldContext.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/player/LocalPlayer.h"
 #include "mc/network/GameConnectionInfo.h"
 #include <algorithm>
 #include <atomic>
@@ -47,6 +48,18 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 std::atomic_bool guestExited{false};
+
+std::string lobbyPlayerName() {
+    if (config.displayName.size() <= 256 && config.displayName.find_first_not_of(" \t\r\n") != std::string::npos) {
+        return config.displayName;
+    }
+    if (auto client = ll::service::getClientInstance()) {
+        if (auto* player = client->getLocalPlayer(); player && !player->mName.get().empty()) {
+            return player->mName.get();
+        }
+    }
+    return std::string(tr("lobby.unnamed_player"));
+}
 
 struct WorldJoin {
     uint64_t hostId;
@@ -87,6 +100,7 @@ struct Lobby {
     uint64_t                                       localId     = 0;
     uint64_t                                       browseId    = std::uniform_int_distribution<uint64_t>(1)(random);
     int                                            protocol    = ll::getNetworkProtocolVersion();
+    Json                                           lobbyRttMs  = nullptr;
     std::string                                    gameVersion = ll::getGameVersion().to_string();
     std::chrono::milliseconds                      base{std::clamp(config.reconnectBaseMs, 100, 30000)};
     std::chrono::milliseconds                      retry = base, heartbeat{5000};
@@ -118,6 +132,7 @@ struct Lobby {
         stunServers.clear();
         serverError.clear();
         ready = false;
+        lobbyRttMs = nullptr;
         connectionLogged = false;
     }
 
@@ -224,6 +239,7 @@ struct Lobby {
         }
         if (type == "pong") {
             deadline = Clock::now() + heartbeat * 3;
+            lobbyRttMs = p.value("lobbyRttMs", Json(nullptr));
         } else if (type == "room.snapshot") {
             decltype(rooms) snapshot;
             for (auto const& item : p.at("rooms").get_ref<Json::array_t const&>()) {
@@ -319,7 +335,7 @@ struct Lobby {
                 "hello",
                 {
                     {"clientNetherNetId", id},
-                    {"playerName", fmt::format("BedLink-{:04X}", browseId & 0xffff)},
+                    {"playerName", lobbyPlayerName()},
                     {"mcVersion", gameVersion},
                     {"modVersion", version ? version->to_string() : ""},
                     {"protocolVersion", protocol}
@@ -345,7 +361,7 @@ struct Lobby {
                 if (current && current != advertised) {
                     send("room.update", {{"roomId", room}, {"worldName", current->name}, {"gameMode", current->mode},
                                          {"currentPlayers", current->players}, {"maxPlayers", current->capacity},
-                                         {"connectedPeers", current->peers}});
+                                         {"connectedPeers", current->peers}, {"playerNames", current->playerNames}});
                     advertised = std::move(current);
                 }
             }
@@ -469,9 +485,11 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
             {
                 {"hostNetherNetId", s.localId               },
                 {"roomName",        arg                     },
+                {"hostName",        lobbyPlayerName()       },
                 {"worldName",       world->name             },
                 {"gameMode",        world->mode             },
                 {"currentPlayers",  world->players          },
+                {"playerNames",     world->playerNames      },
                 {"region",          config.defaultRegion    },
                 {"maxPlayers",      world->capacity         }
         },
@@ -556,7 +574,8 @@ nlohmann::json lobbyPageState() {
     return {{"rooms", std::move(rooms)}, {"room", lobby ? lobby->room : ""}, {"pending", lobby && !lobby->pending.empty()},
             {"host", lobby && lobby->host}, {"hosting", network::getHostingNetworkId().has_value()},
             {"error", lobby ? lobby->serverError : ""}, {"status", status}, {"retryMessage", retryMessage},
-            {"address", config.signalingUrl}, {"autoConnect", config.autoConnect}};
+            {"address", config.signalingUrl}, {"autoConnect", config.autoConnect},
+            {"lobbyRttMs", lobby ? lobby->lobbyRttMs : Json(nullptr)}};
 }
 
 std::string lobbyPageAction(std::string const& action, std::string const& argument) {

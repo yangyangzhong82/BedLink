@@ -14,6 +14,8 @@ struct Config {
 
     // 中心信令服务器 WebSocket 地址（ws:// 或 wss://）
     std::string      signalingUrl             = "wss://lobby.example.com/ws";
+    // 大厅显示名，留空使用游戏内玩家名
+    std::string      displayName              = "";
     // 游戏启动后自动连接中心服
     bool             autoConnect              = true;
     // 断线重连基础间隔（毫秒），指数退避上限 30s

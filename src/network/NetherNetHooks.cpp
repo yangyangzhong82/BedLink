@@ -52,8 +52,10 @@ LL_TYPE_INSTANCE_HOOK(
         int capacity = this->mMaxNumPlayers;
         if (world.empty()) return;
         WorldAnnouncement current{world, std::string(mode), level->getActivePlayerCount(),
-                                  capacity > 0 ? capacity : config.defaultMaxPlayers, {}};
+                                  capacity > 0 ? capacity : config.defaultMaxPlayers, {}, {}};
         level->forEachPlayer([&](Player& player) {
+            auto const& name = player.mName.get();
+            if (!name.empty()) current.playerNames.push_back(name);
             auto const& address = player.getNetworkIdentifier();
             if (address.mType == NetworkIdentifier::Type::NetherNet) {
                 if (auto peer = toP2PId(address.mNetherNetId)) current.peers.push_back(*peer);
@@ -61,6 +63,7 @@ LL_TYPE_INSTANCE_HOOK(
             return true;
         });
         std::ranges::sort(current.peers);
+        std::ranges::sort(current.playerNames);
         std::lock_guard lock(announcementMutex);
         announcementId = id;
         announcement = std::move(current);

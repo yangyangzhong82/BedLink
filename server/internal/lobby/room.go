@@ -8,19 +8,21 @@ import (
 )
 
 type summary struct {
-	ID       string   `json:"roomId"`
-	Name     string   `json:"roomName"`
-	World    string   `json:"worldName"`
-	HostName string   `json:"hostName"`
-	Mode     string   `json:"gameMode"`
-	Version  string   `json:"mcVersion"`
-	Protocol int      `json:"protocolVersion"`
-	Players  int      `json:"currentPlayers"`
-	Capacity int      `json:"maxPlayers"`
-	Locked   bool     `json:"hasPassword"`
-	Region   string   `json:"region"`
-	Tags     []string `json:"tags"`
-	State    string   `json:"state"`
+	ID           string   `json:"roomId"`
+	Name         string   `json:"roomName"`
+	World        string   `json:"worldName"`
+	HostName     string   `json:"hostName"`
+	PlayerNames  []string `json:"playerNames,omitempty"`
+	Mode         string   `json:"gameMode"`
+	Version      string   `json:"mcVersion"`
+	Protocol     int      `json:"protocolVersion"`
+	HostLobbyRTT *int64   `json:"hostLobbyRttMs,omitempty"`
+	Players      int      `json:"currentPlayers"`
+	Capacity     int      `json:"maxPlayers"`
+	Locked       bool     `json:"hasPassword"`
+	Region       string   `json:"region"`
+	Tags         []string `json:"tags"`
+	State        string   `json:"state"`
 }
 
 type room struct {
@@ -31,6 +33,15 @@ type room struct {
 	// 有世界人数上报时，仅未进世界的申请需要额外预留名额。
 	reported bool
 	reserved map[*client]bool
+}
+
+func validPlayerNames(names []string) bool {
+	for _, name := range names {
+		if !validName(name) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Hub) broadcast(payload fields) {
@@ -81,15 +92,17 @@ func (h *Hub) list(c *client, req request) {
 
 func (h *Hub) create(c *client, req request) {
 	var p struct {
-		Name     string   `json:"roomName"`
-		World    string   `json:"worldName"`
-		Mode     string   `json:"gameMode"`
-		Capacity int      `json:"maxPlayers"`
-		Players  *int     `json:"currentPlayers"`
-		Password string   `json:"password"`
-		Region   string   `json:"region"`
-		Tags     []string `json:"tags"`
-		HostID   uint64   `json:"hostNetherNetId"`
+		HostName    string   `json:"hostName"`
+		PlayerNames []string `json:"playerNames"`
+		Name        string   `json:"roomName"`
+		World       string   `json:"worldName"`
+		Mode        string   `json:"gameMode"`
+		Capacity    int      `json:"maxPlayers"`
+		Players     *int     `json:"currentPlayers"`
+		Password    string   `json:"password"`
+		Region      string   `json:"region"`
+		Tags        []string `json:"tags"`
+		HostID      uint64   `json:"hostNetherNetId"`
 	}
 	if !decode(c, req, &p) {
 		return
@@ -106,7 +119,11 @@ func (h *Hub) create(c *client, req request) {
 		c.fail(req.ReqID, "PASSWORD_UNSUPPORTED", "Only public rooms are supported")
 		return
 	}
-	if p.HostID != c.NetworkID || !validName(p.Name) || !validName(p.World) || p.Capacity < 1 ||
+	if p.HostName == "" {
+		p.HostName = c.Name
+	}
+	if p.HostID != c.NetworkID || !validName(p.Name) || !validName(p.World) || !validName(p.HostName) ||
+		!validPlayerNames(p.PlayerNames) || p.Capacity < 1 ||
 		p.Players != nil && *p.Players < 0 || len(p.Mode) > 64 || len(p.Region) > 64 || len(p.Tags) > 16 {
 		c.fail(req.ReqID, "INVALID_REQUEST", "Invalid room details or host network ID")
 		return
@@ -122,8 +139,9 @@ func (h *Hub) create(c *client, req request) {
 	}
 	r := &room{
 		info: summary{
-			ID: rand.Text(), Name: p.Name, World: p.World, HostName: c.Name, Mode: p.Mode,
+			ID: rand.Text(), Name: p.Name, World: p.World, HostName: p.HostName, Mode: p.Mode, PlayerNames: p.PlayerNames,
 			Version: c.Version, Protocol: c.Protocol, Capacity: p.Capacity, Region: p.Region, Tags: p.Tags,
+			HostLobbyRTT: c.lobbyRTT,
 		},
 		host: c, guests: make(map[*client]time.Time),
 	}
@@ -141,24 +159,26 @@ func (h *Hub) create(c *client, req request) {
 
 func (h *Hub) updateRoom(c *client, req request) {
 	var p struct {
-		RoomID   string   `json:"roomId"`
-		World    string   `json:"worldName"`
-		Mode     string   `json:"gameMode"`
-		Players  *int     `json:"currentPlayers"`
-		Capacity int      `json:"maxPlayers"`
-		Peers    []uint64 `json:"connectedPeers"`
+		PlayerNames []string `json:"playerNames"`
+		RoomID      string   `json:"roomId"`
+		World       string   `json:"worldName"`
+		Mode        string   `json:"gameMode"`
+		Players     *int     `json:"currentPlayers"`
+		Capacity    int      `json:"maxPlayers"`
+		Peers       []uint64 `json:"connectedPeers"`
 	}
 	if !decode(c, req, &p) {
 		return
 	}
 	r := c.room
 	if r == nil || r.host != c || r.info.ID != p.RoomID || !r.reported || !validName(p.World) ||
-		len(p.Mode) > 64 || p.Players == nil || *p.Players < 0 || p.Capacity < 1 {
+		len(p.Mode) > 64 || p.Players == nil || *p.Players < 0 || p.Capacity < 1 || !validPlayerNames(p.PlayerNames) {
 		c.fail(req.ReqID, "INVALID_REQUEST", "Expected the host's current world details")
 		return
 	}
 	r.info.World, r.info.Mode = p.World, p.Mode
 	r.info.Players, r.info.Capacity = *p.Players, p.Capacity
+	r.info.PlayerNames = p.PlayerNames
 	for guest := range r.guests {
 		if slices.Contains(p.Peers, guest.NetworkID) {
 			delete(r.reserved, guest)

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,7 @@ type client struct {
 	done      chan struct{}
 	once      sync.Once
 	room      *room
+	lobbyRTT  *int64
 }
 
 func (c *client) stop() {
@@ -140,6 +142,26 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	go c.writeLoop()
+	// 控制帧在网络层应答，测量不受游戏主循环轮询间隔影响。
+	var lastProbe time.Time
+	var probeID string
+	conn.SetPongHandler(func(reply string) error {
+		if probeID == "" || reply != probeID {
+			return nil
+		}
+		ms := time.Since(lastProbe).Milliseconds()
+		probeID = ""
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if c.lobbyRTT == nil || *c.lobbyRTT != ms {
+			c.lobbyRTT = &ms
+			if r := c.room; r != nil && r.host == c {
+				r.info.HostLobbyRTT = c.lobbyRTT
+				h.publish(r)
+			}
+		}
+		return nil
+	})
 	// 给 JSON 转义后的 64 KiB 信令留出空间。
 	conn.SetReadLimit(512 * 1024)
 	for {
@@ -157,6 +179,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		h.handle(c, req)
 		h.mu.Unlock()
+		if (req.Type == "hello" || req.Type == "ping") && c.NetworkID != 0 && time.Since(lastProbe) >= heartbeat {
+			lastProbe = time.Now()
+			probeID = strconv.FormatInt(lastProbe.UnixNano(), 10)
+			if err := conn.WriteControl(websocket.PingMessage, []byte(probeID), lastProbe.Add(heartbeat)); err != nil {
+				return
+			}
+		}
 	}
 }
 
@@ -208,7 +237,7 @@ func (h *Hub) handle(c *client, req request) {
 					h.publish(r)
 				}
 			}
-			c.send("pong", req.ReqID, fields{"clientTs": p.ClientTs, "serverTs": time.Now().UnixMilli()})
+			c.send("pong", req.ReqID, fields{"clientTs": p.ClientTs, "serverTs": time.Now().UnixMilli(), "lobbyRttMs": c.lobbyRTT})
 		}
 	case "room.list":
 		h.list(c, req)

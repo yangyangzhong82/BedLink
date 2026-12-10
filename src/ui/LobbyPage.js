@@ -1,6 +1,10 @@
 // 此组件嵌入当前客户端的设置页模块，共用原生按钮、输入框和焦点系统。
 const bedlinkPage = (() => {
     const { path, labels } = __BEDLINK_OPTIONS__;
+    function roster(h, room) {
+        if (!Array.isArray(room.playerNames) || !room.playerNames.length) return null;
+        return h("div", { style: { wordBreak: "break-all" } }, labels.player_names + "  " + room.playerNames.join(", "));
+    }
     let serial = 0;
     function encodeAction(action) {
         const bytes = new TextEncoder().encode(JSON.stringify(action));
@@ -31,6 +35,7 @@ const bedlinkPage = (() => {
         const h = t.createElement;
         const [state, setState] = t.useState(null);
         const [settings, setSettings] = t.useState(settingsOnly);
+        const [selectedId, setSelectedId] = t.useState("");
         const [address, setAddress] = t.useState("");
         const [automatic, setAutomatic] = t.useState(false);
         const [notice, setNotice] = t.useState("");
@@ -98,21 +103,67 @@ const bedlinkPage = (() => {
         const gap = () => h(Ud, { size: 2 });
         const line = { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between" };
         const rooms = state ? state.rooms : [];
-        const rows = rooms.map(room => h("div", { key: room.roomId, style: {
-            backgroundColor: "#353638", marginBottom: "0.4rem", padding: "0.6rem", ...line
-        } }, h("div", null, h("div", null, room.roomName), h("div", { style: { color: "#c6c6c6" } },
-            room.hostName + "   " + room.currentPlayers + " / " + room.maxPlayers)),
-            state.room === room.roomId
-                ? button(labels.leave, () => act("leave"), busy || state.pending)
-                : button(labels.join, () => act("join", { room: room.roomId }),
-                    busy || state.pending || !!state.room || room.state === "full")));
+        const selected = rooms.find(room => room.roomId === selectedId);
+        const occupancy = room => room.currentPlayers + " / " + room.maxPlayers;
+        function rtt(ms) {
+            return Number.isFinite(ms) && ms >= 0 ? ms + " ms" : "—";
+        }
+        function latency(room) {
+            const viewer = state.lobbyRttMs;
+            const host = room.hostLobbyRttMs;
+            return Number.isFinite(viewer) && Number.isFinite(host) ? rtt(viewer + host) : "—";
+        }
+        function openDetails(id) {
+            setNotice("");
+            setSelectedId(id);
+        }
+        function back() {
+            if (settings && !settingsOnly) setSettings(false);
+            else if (selectedId) setSelectedId("");
+            else close();
+            setNotice("");
+        }
+        function roomAction(room) {
+            if (state.room === room.roomId) return button(labels.leave, () => act("leave"), busy || state.pending);
+            return button(room.state === "full" ? labels.full : labels.join, () => act("join", { room: room.roomId }),
+                busy || state.pending || !!state.room || room.state === "full", "primary");
+        }
+        function roomRow(room) {
+            const open = () => openDetails(room.roomId);
+            return h("div", { key: room.roomId, onClick: open, style: {
+                ...line, backgroundColor: "#353638", marginBottom: "0.4rem", padding: "0.6rem"
+            } }, h("div", { style: { flex: 1, minWidth: 0, wordBreak: "break-all" } },
+                h("div", null, room.roomName),
+                h("div", null, labels.room_host + "  " + room.hostName + "   " + occupancy(room)),
+                h("div", { style: { color: "#c6c6c6" } }, labels.game_version + "  " + (room.mcVersion || "—")
+                    + "   " + labels.protocol + "  " + (room.protocolVersion || "—")
+                    + "   " + labels.latency + "  " + latency(room)),
+                roster(h, room)),
+                h("div", { onClick: e => e.stopPropagation() },
+                    button(labels.room_details, open, false), roomAction(room)));
+        }
+        function roomDetails(room) {
+            if (!room) return h("div", null, state && state.status === "online" ? labels.room_gone : "");
+            const field = (label, value) => h("div", { style: { ...line, padding: "0.3rem 0" } },
+                h("div", { style: { color: "#c6c6c6", marginRight: "1rem" } }, label),
+                h("div", { style: { flexShrink: 1, wordBreak: "break-all" } }, value || "—"));
+            return h("div", { style: { padding: "0.7rem", backgroundColor: "#353638" } },
+                h("div", { style: { fontSize: "1.25rem", wordBreak: "break-all" } }, room.roomName), gap(),
+                field(labels.room_host, room.hostName), field(labels.world, room.worldName),
+                field(labels.mode, room.gameMode), field(labels.region, room.region),
+                field(labels.game_version, room.mcVersion), field(labels.protocol, room.protocolVersion),
+                field(labels.latency, latency(room)),
+                field(labels.viewer_rtt, rtt(state.lobbyRttMs)), field(labels.host_rtt, rtt(room.hostLobbyRttMs)),
+                field(labels.room_players, occupancy(room)), roster(h, room),
+                field(labels.room_id, room.roomId), gap(), roomAction(room));
+        }
 
         return h("div", { style: { display: "flex", flexDirection: "column", width: "100%", height: "100%",
             backgroundColor: "#202122", color: "#ffffff", padding: "1rem", boxSizing: "border-box" } },
             h("div", { style: line }, h("div", { style: { width: "22%" } },
-                button(labels.back, settings ? (settingsOnly ? close : () => { setSettings(false); setNotice(""); }) : close, busy)),
-                h("div", null, settings ? labels.settings : labels.title),
-                h("div", { style: { width: "30%" } }, settings ? null : button(labels.settings, edit, !state || busy))), gap(),
+                button(labels.back, back, busy)),
+                h("div", null, settings ? labels.settings : selectedId ? labels.room_details : labels.title),
+                h("div", { style: { width: "30%" } }, settings || selectedId ? null : button(labels.settings, edit, !state || busy))), gap(),
             h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
             state && state.error ? h("div", null, state.error) : null, gap(),
             settings ? h("div", null,
@@ -120,8 +171,9 @@ const bedlinkPage = (() => {
                     maxLength: 1024, onChange: setAddress }), gap(),
                 button(labels.auto + "  " + (automatic ? labels.on : labels.off), () => setAutomatic(!automatic), busy),
                 gap(), button(labels.apply, () => act("save", { address, automatic }), busy, "primary"))
-            : h("div", { style: { flexGrow: 1, overflowY: "auto" } },
-                rooms.length ? rows : h("div", null, state && state.status === "online" ? labels.empty : "")),
+            : h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
+                selectedId ? roomDetails(selected) : rooms.length ? rooms.map(roomRow)
+                    : h("div", null, state && state.status === "online" ? labels.empty : "")),
             h("div", null, notice));
     }
 
@@ -192,7 +244,8 @@ const bedlinkPage = (() => {
                     h("div", null, labels.room_active), gap(),
                     room ? h("div", null,
                         h("div", { style: { wordBreak: "break-all" } }, labels.room_host + "  " + room.hostName),
-                        h("div", null, labels.room_players + "  " + room.currentPlayers + " / " + room.maxPlayers))
+                        h("div", null, labels.room_players + "  " + room.currentPlayers + " / " + room.maxPlayers),
+                        roster(h, room))
                         : h("div", null, labels.loading), gap(),
                     h("div", null, labels.room_id),
                     h("div", { style: { wordBreak: "break-all" } }, state.room), gap(),
