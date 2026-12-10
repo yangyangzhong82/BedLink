@@ -1,58 +1,100 @@
 # BedLink
 
-Minecraft Bedrock 客户端多人联机大厅模组（LeviLamina Client）。无需添加 Xbox 好友、无需端口映射，即可发布本地存档为房间或一键加入他人房间。
+Minecraft Bedrock 客户端多人联机大厅模组（LeviLamina Client）。无需添加 Xbox 好友、无需端口映射，即可将本地存档发布为公开房间，或一键加入他人房间。
 
-设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。
+技术架构与协议说明见 [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 构建
+## 环境要求
 
-```powershell
-xmake f -a x64 -m release -p windows --toolchain=clang-cl --target_type=client -y
-xmake -y
-```
+- **客户端**：Windows x64、Minecraft Bedrock `1.26.60.05`、LeviLamina Client `26.60.14` 及以上
+- **大厅服务端**：Go `1.24+`（或直接使用编译产物 / Docker 部署）
 
-产物输出到 `bin/BedLink/`。
+## 客户端安装与使用
+
+将整个 `BedLink/` 目录安装到游戏 `mods/BedLink/` 下并启动游戏。首次启动会自动将默认模板复制到 `mods/BedLink/config/config.jsonc`。
+
+### 游戏内界面
+
+- **浏览与加入房间**：在主菜单 **游戏 → 世界** 页点击与“创建新世界”同行的 **联机大厅**，查看公开房间、房主和人数，点击 **申请加入** 即可连入。页面右上角 **大厅设置** 可修改中心服地址与自动连接。
+- **发布与关闭房间**：进入已开启“多人游戏”的本地世界，打开 **设置**，在 **多人游戏** 旁选择 **创建联机房间**，填写房间名发布，或关闭已发布的房间。
+- **快捷设置弹窗**：随时按 `F8`（默认热键）或输入 `/bedlink settings`，填写完整中心服地址（如 `wss://lobby.example.org/ws` 或 `ws://192.168.1.10:8080/ws`）并点击 **保存并连接**。切换中心服会自动退出原房间。
+
+### 客户端命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/bedlink connect` | 手动连接大厅（关闭自动连接时使用） |
+| `/bedlink list` | 查看已同步的房间 ID 和房间名 |
+| `/bedlink create <房间名>` | 将当前已开启多人联机的本地世界发布到大厅 |
+| `/bedlink join <房间ID>` | 在主菜单申请加入指定房间 |
+| `/bedlink leave` | 客机退出房间；房主执行时关闭房间 |
+| `/bedlink settings` | 打开大厅快捷设置窗口 |
+
+### 常用配置（`config.jsonc`）
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `signalingUrl` | `wss://lobby.example.com/ws` | 中心信令服 WebSocket 地址（支持 `ws://` / `wss://`） |
+| `autoConnect` | `true` | 启动游戏后是否自动连接大厅 |
+| `reconnectBaseMs` | `2000` | 断线重连基础间隔（毫秒，指数退避上限 30 秒） |
+| `toggleHotkeyVk` | `119` | 快捷设置热键的 Windows VK 码（`119` = `F8`） |
+| `defaultMaxPlayers` | `8` | 建房默认人数上限 |
+| `defaultRegion` | `"CN"` | 建房默认区域标签 |
+| `fallbackStunServers` | MiWiFi / Cloudflare STUN | 中心服未下发 STUN 时的本地兜底列表 |
+| `language` / `logLevel` | `"zh_CN"` / `"Info"` | 界面语言与日志级别 |
 
 ## 启动大厅服务端
 
-部署时，直接启动 `bedlink-server`（Windows 为 `bedlink-server.exe`）。首次启动会在程序旁生成 `bedlink-server.json` 并启动大厅。以后编辑这个文件并重启服务即可，示例默认值如下。
+直接运行 `bedlink-server`（Windows 为 `bedlink-server.exe`）。首次启动会在程序同目录生成默认配置文件 `bedlink-server.json`：
 
 ```json
 {
     "listen": "127.0.0.1:8080",
-    "stunServers": ["stun:stun.cloudflare.com:3478"]
+    "stunServers": [
+        "stun:stun.cloudflare.com:3478"
+    ],
+    "turn": {
+        "urls": [],
+        "staticAuthSecret": "",
+        "ttlSec": 600
+    }
 }
 ```
 
-- **同机反向代理**可直接使用默认配置，将 `wss://你的域名/ws` 转发到 `ws://127.0.0.1:8080/ws`。
-- **客户端直接连接**时，把 `listen` 改为 `0.0.0.0:8080`，允许该 TCP 端口入站，玩家填写 `ws://服务器IP:8080/ws`。
-- **自定义配置位置**可用 `-config 配置文件路径`。原有 `-listen` 和 `-stun` 仍可覆盖本次启动的设置。
+- **同机反向代理（推荐）**：保持 `127.0.0.1:8080`，由反向代理将 `wss://你的域名/ws` 转发至 `ws://127.0.0.1:8080/ws`。
+- **客户端直连**：将 `listen` 改为 `0.0.0.0:8080` 并放行 TCP 8080，客户端填写 `ws://服务器IP:8080/ws`。
+- **命令行参数**：`-config <路径>` 指定配置文件；`-listen`、`-stun` 可临时覆盖本次启动配置。
+- **TURN 中继与 Docker 部署**：需要为对称 NAT 玩家提供 `coturn` 中继或使用 Docker Compose 部署时，见 [server/deploy/README.md](server/deploy/README.md)。
 
-从源码运行需 Go 1.24 或更高版本。在仓库根目录执行以下命令，配置文件会保存在 `server` 目录中。
+从源码运行（需 Go 1.24+）：
 
 ```powershell
 cd server
 go run ./cmd/bedlink-server -config bedlink-server.json
 ```
 
-基础版支持无密码房间。房间人数按房主及已获准且仍在房间内的大厅连接计算。信令授权有效期为 10 分钟。客机离开或断线时释放名额，房主离开时关闭房间。
+## 构建与自检
 
-在仓库根目录运行 `.\scripts\check-lobby.ps1` 即可自检。脚本用当前 Go 源码在随机本地端口启动临时大厅，模拟房主和客机完成建房、查房、入房、双向信令及断线清理。运行结束自动关闭大厅，失败时会打印具体步骤并返回非零退出码。
+**构建客户端模组**（产物输出至 `bin/BedLink/`）：
 
-## 客户端连接大厅
+```powershell
+xmake f -a x64 -m release -p windows --toolchain=clang-cl --target_type=client -y
+xmake -y
+```
 
-安装整个 `bin/BedLink/` 模组目录并启动游戏。在 **游戏 → 世界** 页点击与“创建新世界”同一行的 **联机大厅**，即可查看房间、房主和人数，选择房间可以申请加入。此入口适配 Windows 基岩版 1.26.60.05 的 OreUI 菜单。
+**服务端联调自检**（在仓库根目录执行）：
 
-在大厅内点 **大厅设置**，输入中心服的完整地址，例如 `wss://lobby.example.org/ws` 或 `ws://192.168.1.10:8080/ws`，选择是否在下次启动时自动连接，再点 **保存并连接**。保存后返回房间列表，页面会显示连接状态。切换中心服会退出原大厅房间。F8 和 `/bedlink settings` 也可以打开快捷设置。
+```powershell
+.\scripts\check-lobby.ps1
+```
 
-| 客户端命令 | 用途 |
-| --- | --- |
-| `/bedlink list` | 显示已同步的房间名和房间 ID |
-| `/bedlink create 房间名` | 将当前多人世界发布到大厅，使用配置中的人数上限和区域 |
-| `/bedlink join 房间ID` | 从主菜单申请加入房间，获批后由游戏连接房主的世界 |
-| `/bedlink leave` | 客机退出大厅房间，房主执行时关闭房间 |
+脚本会运行 Go 集成测试，在本地随机端口启动临时大厅，自动验证建房、查房、入房、双向信令转发与断线清理。
 
-主菜单可用临时 ID 浏览和申请入房。游戏开始连接时，如果客机的 NetherNet ID 发生变化，中心服会在同一连接上更新授权并保留房间名额，此功能需要同步更新大厅服务端。大厅用临时昵称显示客户端，发布时使用输入的房间名作为世界标签。连接中断后会清除房间和授权，按 `reconnectBaseMs` 指数退避重连，最长间隔 30 秒。
+## 当前限制
+
+- 仅支持公开无密码房间；房间人数按当前已获准且在线的大厅连接数统计。
+- OreUI 页面入口适配 Windows 基岩版 `1.26.60.05`；若后续游戏更新导致布局不匹配，仍可通过 `F8` 与 `/bedlink` 命令使用。
+- 不支持游戏运行期间热卸载，请退出游戏后再卸载模组。
 
 ## License
 
