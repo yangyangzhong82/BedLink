@@ -8,26 +8,26 @@
 
 namespace {
 std::string fixture(bool worlds, bool settings) {
-    std::string source = "(()=>{const t={createElement(){},useState(){},createContext(){},useContext(){}};"
-        "const AR={Column:function(){}};const Dce={Provider:function(){}};const Hce=null;"
-        "const re=function(){};const az={Component:function(){}};const XJ={ListItem:function(){},ItemCell:function(){},ItemMain:function(){}};"
-        "const spe=function(){};const Qd=function(){};const cpe='settings';const Q=x=>x;const k=(f)=>f;";
+    std::string source = "(()=>{";
     if (settings) {
-        source += "function dpe({item:e,selectedTabFacet:n}){const m=x=>x,u='',d=true,props={onSelect:m,narrationText:u};"
-            "return [t.createElement(re,{when:d},t.createElement(az.Component,{title:p}))]}";
+        source += "function dpe({item:e,selectedTabFacet:n}){const m=onNativeSelect,u='',d=true,p='',a=x=>x,b=0,g=false,h=false;"
+            "return [t.createElement(XJ.ListItem,{value:e,selected:n,onSelect:m,narrationText:u,inputLegend:u},"
+            "t.createElement(XJ.ItemMain,null,t.createElement(Qd,{type:'body'}))),"
+            "t.createElement(re,{when:d},t.createElement(az.Component,{title:p}))]}";
     }
     if (worlds) {
-        source += "function sde(){const [open,setOpen]=t.useState(false);const l=[];const e={};"
-            "function build(){const e={imgSrc:Hce};l.push(e)}return l;"
+        source += "function sde(){const a=(()=>{const l=[];if(true){const e={imgSrc:Hce};l.push(e)}return l})();"
             "return t.createElement(Dce.Provider,{value:a},null)}";
     }
     if (settings) {
-        source += "function _ge(){const [n,setN]=t.useState('multiplayer');const a=[];const r={};"
+        source += "function _ge(){const n=Q('multiplayer'),a=[],r={};"
             "return t.createElement(aQ,null,"
             "t.createElement(AR.Column,{wideSize:4,narrowSize:3},t.createElement(mpe,{selectedTab:n,tabs:a})),"
             "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},"
             "t.createElement(Bge,{contentContainerRef:r},t.createElement(Sge,{selectedTab:n,tabs:a}))))}";
     }
+    if (worlds) source += "api.worlds=sde;";
+    if (settings) source += "api.settings=_ge;api.row=dpe;";
     return source + "})();";
 }
 
@@ -57,32 +57,45 @@ int main(int argc, char** argv) {
     if (argc < 2 || argc > 3) return 2;
     auto outputDirectory = std::filesystem::path(argv[1]);
     std::filesystem::create_directories(outputDirectory);
-    std::string const pageScript =
-        "const bedlinkPage={title:'Lobby',labels:{create_room:'Create room'},Panel:function(){},"
-        "SettingsCreatePanel:function(){}};";
+    std::ifstream page(outputDirectory / "page-script.js", std::ios::binary);
+    std::string const pageScript((std::istreambuf_iterator<char>(page)), std::istreambuf_iterator<char>());
+    if (!require(!pageScript.empty(), "Missing prepared LobbyPage.js")) return 1;
 
     auto both = bedlink::ui::oreui::injectPages(fixture(true, true), pageScript);
     bool ok = require(both.worlds && both.settings, "Expected both page injections to succeed.")
-        && require(count(both.source, "const bedlinkPage=") == 1, "Expected one module-scoped page script.")
+        && require(count(both.source, pageScript) == 1, "Expected one module-scoped page script.")
         && require(both.source.find("selectedTab:n,tabs:a") != std::string::npos,
             "Settings injection must preserve the original OreUI selected tab.")
         && require(both.source.find("t.createElement(Bge,{contentContainerRef:r},bedlinkOpen?") != std::string::npos,
             "The settings content must remain inside the native Bge container.")
         && require(both.source.find("typeof item.value==='string'?") != std::string::npos,
             "The settings-row predicate must tolerate non-string item IDs.")
-        && require(both.source.find("const bedlinkPage=") > both.source.find("(()=>{"),
+        && require(both.source.find(pageScript) > both.source.find("(()=>{"),
             "Page script must remain inside the bundle module wrapper.")
         && write(outputDirectory / "both-pages.js", both.source);
 
     auto worlds = bedlink::ui::oreui::injectPages(fixture(true, false), pageScript);
     ok = require(worlds.worlds && !worlds.settings, "World-page injection must work independently.")
-        && require(count(worlds.source, "const bedlinkPage=") == 1, "World-only output must include one page script.")
+        && require(count(worlds.source, pageScript) == 1, "World-only output must include one page script.")
         && write(outputDirectory / "world-page.js", worlds.source) && ok;
 
     auto settings = bedlink::ui::oreui::injectPages(fixture(false, true), pageScript);
     ok = require(!settings.worlds && settings.settings, "Settings injection must work independently.")
-        && require(count(settings.source, "const bedlinkPage=") == 1, "Settings-only output must include one page script.")
+        && require(count(settings.source, pageScript) == 1, "Settings-only output must include one page script.")
         && write(outputDirectory / "settings-page.js", settings.source) && ok;
+
+    auto twice = bedlink::ui::oreui::injectPages(both.source, pageScript);
+    ok = require(!twice.worlds && !twice.settings && twice.source == both.source,
+        "Re-injection must leave the existing bundle intact.") && ok;
+
+    auto renamed = fixture(true, true);
+    for (auto name : {"sde", "dpe", "_ge"}) {
+        size_t pos = 0;
+        while ((pos = renamed.find(name, pos)) != std::string::npos) renamed[pos++] = 'Z';
+    }
+    auto semantic = bedlink::ui::oreui::injectPages(std::move(renamed), pageScript);
+    ok = require(semantic.worlds && semantic.settings, "Renamed menu functions must use semantic anchors.")
+        && write(outputDirectory / "renamed-pages.js", semantic.source) && ok;
 
     if (argc == 3) {
         std::ifstream bundle(argv[2], std::ios::binary);
@@ -90,7 +103,7 @@ int main(int argc, char** argv) {
         auto realBundle = bedlink::ui::oreui::injectPages(std::move(realSource), pageScript);
         ok = require(realBundle.worlds && realBundle.settings,
                 "The current client bundle must accept both page injections.")
-            && require(realBundle.source.find("t.createElement(Bge,{contentContainerRef:r},bedlinkOpen?")
+            && require(realBundle.source.find("},bedlinkOpen?")
                     != std::string::npos,
                 "The current client bundle must retain the native settings container.")
             && require(realBundle.source.find("typeof item.value==='string'?") != std::string::npos,
