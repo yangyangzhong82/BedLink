@@ -107,7 +107,7 @@ std::string settingsRowState(std::string const& react, std::string const& item, 
     // 原版 ListItem 用 Facet 订阅 value、selected 和 narrationText。
     return "const bedlink=" + react + ".useContext(bedlinkSettingsContext),"
         "bedlinkValue=Q('bedlink-create-room'),bedlinkLabel=Q(bedlink?bedlink.label:''),"
-        "bedlinkMultiplayer=k(item=>{const value=typeof item.value==='string'?item.value.toLowerCase().replace(/-jsonui$/,''):'';"
+        "bedlinkMultiplayer=k(item=>{const value=item&&typeof item.value==='string'?item.value.toLowerCase().replace(/-jsonui$/,''):'';"
         "return value==='multiplayer_game'||value==='multiplayer'||value==='menu.multiplayer'||"
         "value==='options.group.multiplayer'},[],[" + item + "]),"
         "bedlinkActive=k(tab=>tab==='bedlink-create-room',[],[" + selectedTab + "]);";
@@ -247,6 +247,8 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
 
 InjectionResult injectPages(std::string source, std::string const& pageScript) {
     InjectionResult result{std::move(source)};
+    if (pageScript.empty() || result.source.find("bedlinkSettingsContext") != std::string::npos
+        || result.source.find("bedlinkPage.Panel") != std::string::npos) return result;
     auto            worldsSource = result.source;
     result.worlds = insertLobbyPage(worldsSource, pageScript);
     if (result.worlds) result.source = std::move(worldsSource);

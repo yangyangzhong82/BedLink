@@ -8,13 +8,13 @@
     // 界面及日志语言，对应 lang 目录中的语言文件名（不含扩展名）。
     "language": "zh_CN",
 
-    // 中心信令服务器 WebSocket 地址（支持 ws:// 或 wss://）。
-    "signalingUrl": "wss://lobby.example.com/ws",
+    // 中心信令服务器 WebSocket 地址（支持 ws:// 或 wss://），留空时不连接大厅。
+    "signalingUrl": "",
 
     // 大厅显示名（最多 256 个 UTF-8 字节），留空自动使用游戏内玩家名。
     "displayName": "",
 
-    // 是否在游戏启动后自动连接中心服。
+    // 是否在游戏启动后自动连接已配置的中心服。
     "autoConnect": true,
 
     // 断线自动重连基础间隔（毫秒，采用指数退避，上限 30s）。

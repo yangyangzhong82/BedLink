@@ -1,6 +1,12 @@
 // 此组件嵌入当前客户端的设置页模块，共用原生按钮、输入框和焦点系统。
 const bedlinkPage = (() => {
     const { path, labels } = __BEDLINK_OPTIONS__;
+    const connectionActions = {
+        offline: [labels.connect, "connect"],
+        connecting: [labels.cancel_connect, "disconnect"],
+        retrying: [labels.retry_now, "connect"],
+        online: [labels.disconnect, "disconnect"]
+    };
     const originalConsoleError = console.error;
     console.error = (...args) => {
         const message = args.map(value => value && value.stack ? value.stack : String(value)).join("\n");
@@ -67,7 +73,7 @@ const bedlinkPage = (() => {
                     if (!mounted.current) return;
                     status = next.status;
                     setState(next);
-                    if (settingsOnly && !settingsInitialized.current) {
+                    if ((settingsOnly || next.status === "unconfigured") && !settingsInitialized.current) {
                         settingsInitialized.current = true;
                         setAddress(next.address);
                         setAutomatic(next.autoConnect);
@@ -115,6 +121,9 @@ const bedlinkPage = (() => {
         }
         const gap = () => h(Ud, { size: 2 });
         const line = { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between" };
+        const unconfigured = state && state.status === "unconfigured";
+        const showSettings = settings || unconfigured;
+        const connectionAction = state && connectionActions[state.status];
         const rooms = state ? state.rooms : [];
         const selected = rooms.find(room => room.roomId === selectedId);
         const occupancy = room => room.currentPlayers + " / " + room.maxPlayers;
@@ -175,12 +184,16 @@ const bedlinkPage = (() => {
             backgroundColor: "#202122", color: "#ffffff", padding: "1rem", boxSizing: "border-box" } },
             h("div", { style: line }, h("div", { style: { width: "22%" } },
                 button(labels.back, back, busy)),
-                h("div", null, settings ? labels.settings : selectedId ? labels.room_details : labels.title),
-                h("div", { style: { width: "30%" } }, settings || selectedId ? null : button(labels.settings, edit, !state || busy))), gap(),
-            h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
+                h("div", null, unconfigured ? labels.configure : showSettings ? labels.settings
+                    : selectedId ? labels.room_details : labels.title),
+                h("div", { style: { width: "30%" } }, showSettings || selectedId ? null : button(labels.settings, edit, !state || busy))), gap(),
+            h("div", { style: line },
+                h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
+                !showSettings && !selectedId && connectionAction
+                    ? button(connectionAction[0], () => act(connectionAction[1]), busy) : null),
             state && state.error ? h("div", null, state.error) : null, gap(),
-            settings ? h("div", null,
-                h(Og, { label: labels.address, placeholder: "wss://example.org/ws", value: address,
+            showSettings ? h("div", null,
+                h(Og, { label: labels.address, value: address,
                     maxLength: 1024, onChange: setAddress }), gap(),
                 button(labels.auto + "  " + (automatic ? labels.on : labels.off), () => setAutomatic(!automatic), busy),
                 gap(), button(labels.apply, () => act("save", { address, automatic }), busy, "primary"))

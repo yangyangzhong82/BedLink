@@ -92,6 +92,22 @@ std::string frame(std::string_view type, Json payload, std::string_view request 
     return msg.dump();
 }
 
+std::string_view lobbyErrorKey(std::string_view code) {
+    if (code == "ROOM_FULL") return "lobby.room_full";
+    if (code == "ROOM_NOT_FOUND") return "lobby.room_not_found";
+    if (code == "PROTOCOL_MISMATCH") return "lobby.protocol_mismatch";
+    if (code == "ALREADY_IN_ROOM") return "lobby.already_in_room";
+    if (code == "HOST_ALREADY_ACTIVE") return "lobby.host_already_active";
+    if (code == "ID_IN_USE") return "lobby.id_in_use";
+    return "lobby.request_failed";
+}
+
+struct LobbyError : std::runtime_error {
+    LobbyError(std::string_view key, std::string const& detail) : std::runtime_error(detail), key(key) {}
+
+    std::string_view key;
+};
+
 struct Lobby {
     network::SignalingRouter&                      router = network::SignalingRouter::getInstance();
     std::shared_ptr<WsClient>                      socket;
@@ -146,7 +162,7 @@ struct Lobby {
 
     void send(std::string_view type, Json payload, std::string_view request = {}) {
         if (!socket->send(frame(type, std::move(payload), request))) {
-            throw std::runtime_error("WebSocket send queue unavailable");
+            throw LobbyError("lobby.connect_failed", "WebSocket send queue unavailable");
         }
     }
 
@@ -208,13 +224,14 @@ struct Lobby {
         auto        req  = message.value("reqId", std::string{});
         if (type == "error") {
             auto code = p.at("code").get<std::string>();
-            if (!ready) throw std::runtime_error(tr("lobby.handshake_rejected", code));
+            auto key = lobbyErrorKey(code);
+            if (!ready) throw LobbyError(key, tr("lobby.handshake_rejected", code));
             logger.warn(tr("lobby.error", code));
             if (req == "bind_guest" && joinCancelled) {
-                serverError = code == "UNKNOWN_TYPE" ? std::string(tr("lobby.update_server")) : tr("lobby.error", code);
+                serverError = tr(code == "UNKNOWN_TYPE" ? "lobby.update_server" : key);
                 *joinCancelled = true;
             } else if (!joinCancelled || !*joinCancelled) {
-                serverError = tr("lobby.error", code);
+                serverError = tr(key);
             }
             if (req == pending) {
                 pending.clear();
@@ -357,7 +374,9 @@ struct Lobby {
             logger.info(tr("lobby.hello_queued", gameVersion, version ? version->to_string() : "", protocol));
             deadline = now + 15s;
         }
-        if (!socket->poll()) throw std::runtime_error("WebSocket closed by remote server");
+        if (!socket->poll()) {
+            throw LobbyError(ready ? "lobby.connection_lost" : "lobby.connect_failed", "WebSocket closed by remote server");
+        }
         if (socket->connected() && !connectionLogged) {
             connectionLogged = true;
             logger.info(tr("lobby.websocket_open"));
@@ -390,8 +409,13 @@ struct Lobby {
             send("room.leave", {{"roomId", room}}, "leave");
             awaitReply("leave");
         }
-        if (!pending.empty() && now >= requestDeadline) throw std::runtime_error("Lobby room request timed out");
-        if (now >= deadline) throw std::runtime_error("Lobby handshake or heartbeat timed out");
+        if (!pending.empty() && now >= requestDeadline) {
+            throw LobbyError("lobby.room_timeout", "Lobby room request timed out");
+        }
+        if (now >= deadline) {
+            if (ready) throw LobbyError("lobby.connection_lost", "Lobby heartbeat timed out");
+            throw LobbyError("lobby.connect_failed", "Lobby handshake timed out");
+        }
         if (ready && now >= nextPing) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch()
@@ -411,9 +435,9 @@ struct Lobby {
         }
     }
 
-    void failed(std::string const& reason) {
+    void failed(std::string_view key, std::string const& reason) {
         disconnect();
-        serverError = reason;
+        serverError = tr(key);
         logger.warn(tr("lobby.retry", config.signalingUrl, reason, retry.count()));
         nextConnect = Clock::now() + retry;
         retry       = std::min(retry * 2, std::chrono::milliseconds(30000));
@@ -423,9 +447,17 @@ struct Lobby {
 // 主循环和命令串行访问会话，NetherNet 出站只访问 WebSocket 自身的队列。
 std::mutex             mutex;
 std::shared_ptr<Lobby> lobby;
+bool                   addressConfigured = false;
 Clock::time_point      nextTick{};
 ll::event::ListenerPtr commandListener;
 ll::event::ListenerPtr cancelJoinListener, exitLevelListener;
+
+void disconnectLobby() {
+    std::lock_guard lock(mutex);
+    if (!lobby) return;
+    lobby->disconnect();
+    lobby.reset();
+}
 
 void tickLobby(ClientInstance& client) {
     auto now = Clock::now();
@@ -448,15 +480,18 @@ void tickLobby(ClientInstance& client) {
             logger.info(tr("lobby.join_world", join->worldName, join->hostId));
             join->start(client);
         }
+    } catch (LobbyError const& error) {
+        lobby->failed(error.key, error.what());
     } catch (winrt::hresult_error const& error) {
         if (!lock.owns_lock()) lock.lock();
         if (!lobby) return;
-        lobby->failed(fmt::format("{} (0x{:08X})", winrt::to_string(error.message()),
+        lobby->failed(lobby->ready ? "lobby.request_failed" : "lobby.connect_failed",
+                      fmt::format("{} (0x{:08X})", winrt::to_string(error.message()),
                                   static_cast<uint32_t>(error.code().value)));
     } catch (std::exception const& error) {
         if (!lock.owns_lock()) lock.lock();
         if (!lobby) return;
-        lobby->failed(error.what());
+        lobby->failed(lobby->ready ? "lobby.request_failed" : "lobby.connect_failed", error.what());
     }
 }
 
@@ -503,7 +538,7 @@ std::optional<network::WorldAnnouncement> worldForRoomCreation(uint64_t hostId) 
     return world;
 }
 
-std::string_view requestRoom(std::string_view command, std::string const& arg) {
+std::string_view requestRoom(std::string_view command, std::string const& arg) try {
     std::lock_guard lock(mutex);
     if (!lobby || !lobby->ready) {
         return "lobby.offline";
@@ -563,6 +598,9 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
     s.awaitReply(command);
     s.serverError.clear();
     return {};
+} catch (LobbyError const& error) {
+    logger.warn(tr("lobby.error", error.what()));
+    return error.key;
 }
 
 void roomCommand(CommandOutput& out, std::string_view command, std::string const& arg = {}) {
@@ -588,7 +626,9 @@ void registerCommands() {
     });
     cmd.overload().text("settings").execute([] { ui::openLobbySettings(); });
     cmd.overload().text("connect").execute([](CommandOrigin const&, CommandOutput& out) {
-        out.success(tr(connectLobby() ? "lobby.online" : "lobby.connecting"));
+        auto status = connectLobby();
+        if (status == "page.unconfigured") out.error(tr(status));
+        else out.success(tr(status));
     });
     cmd.overload().text("list").execute([](CommandOrigin const&, CommandOutput& out) { roomCommand(out, "list"); });
     cmd.overload().text("leave").execute([](CommandOrigin const&, CommandOutput& out) { roomCommand(out, "leave"); });
@@ -601,10 +641,16 @@ void registerCommands() {
 }
 } // namespace
 
-bool connectLobby() {
+std::string_view connectLobby() {
     std::lock_guard lock(mutex);
+    if (!addressConfigured) return "page.unconfigured";
     if (!lobby) lobby = std::make_shared<Lobby>();
-    return lobby->ready;
+    if (lobby->ready) return "lobby.online";
+    if (!lobby->socket) {
+        lobby->nextConnect = {};
+        lobby->serverError.clear();
+    }
+    return "lobby.connecting";
 }
 
 nlohmann::json lobbyPageState() {
@@ -613,7 +659,8 @@ nlohmann::json lobbyPageState() {
     if (lobby) for (auto const& [_, room] : lobby->rooms) rooms.push_back(room);
     auto hosting = network::getHostingNetworkId();
     bool hasAnnouncement = lobby && hosting == lobby->localId && network::getWorldAnnouncement(*hosting).has_value();
-    std::string status = lobby ? (lobby->ready ? "online" : "connecting") : "offline";
+    std::string status = lobby ? (lobby->ready ? "online" : "connecting")
+                               : (addressConfigured ? "offline" : "unconfigured");
     std::string retryMessage;
     if (lobby && !lobby->socket && !lobby->serverError.empty()) {
         auto seconds = std::chrono::ceil<std::chrono::seconds>(lobby->nextConnect - Clock::now()).count();
@@ -626,11 +673,19 @@ nlohmann::json lobbyPageState() {
             {"host", lobby && lobby->host}, {"hosting", hosting.has_value()},
             {"announcement", hasAnnouncement},
             {"error", lobby ? lobby->serverError : ""}, {"status", status}, {"retryMessage", retryMessage},
-            {"address", config.signalingUrl}, {"autoConnect", config.autoConnect},
+            {"address", addressConfigured ? config.signalingUrl : ""}, {"autoConnect", config.autoConnect},
             {"lobbyRttMs", lobby ? lobby->lobbyRttMs : Json(nullptr)}};
 }
 
 std::string lobbyPageAction(std::string const& action, std::string const& argument) {
+    if (action == "connect") {
+        auto status = connectLobby();
+        return status == "page.unconfigured" ? std::string(tr(status)) : std::string{};
+    }
+    if (action == "disconnect") {
+        disconnectLobby();
+        return {};
+    }
     if (action != "join" && action != "leave" && action != "create")
         return std::string(tr("lobby.room_state"));
     if (action == "create" && argument.empty()) return std::string(tr("lobby.room_name_required"));
@@ -644,7 +699,9 @@ bool validLobbyAddress(std::wstring const& address) {
         return false;
     try {
         winrt::Windows::Foundation::Uri uri(address);
-        return (uri.SchemeName() == L"ws" || uri.SchemeName() == L"wss") && !uri.Host().empty();
+        auto host = uri.Host();
+        return (uri.SchemeName() == L"ws" || uri.SchemeName() == L"wss") && !host.empty()
+            && _wcsicmp(host.c_str(), L"lobby.example.com") != 0;
     } catch (winrt::hresult_error const&) {
         return false;
     }
@@ -656,6 +713,7 @@ bool applyLobbySettings(std::string const& url, bool autoConnect) {
     if (addressChanged || autoConnect != config.autoConnect) {
         if (!ConfigManager::getInstance().saveLobbySettings(url, autoConnect)) return false;
     }
+    addressConfigured = true;
     if (!lobby) {
         lobby = std::make_shared<Lobby>();
     } else if (addressChanged || !lobby->ready) {
@@ -685,7 +743,8 @@ void enableLobby() {
         }
     );
     std::lock_guard lock(mutex);
-    if (config.autoConnect && !lobby) {
+    addressConfigured = validLobbyAddress(std::wstring(winrt::to_hstring(config.signalingUrl)));
+    if (config.autoConnect && addressConfigured && !lobby) {
         logger.info(tr("lobby.auto_connect", config.signalingUrl));
         lobby = std::make_shared<Lobby>();
     } else if (!config.autoConnect) {
@@ -704,10 +763,7 @@ void disableLobby() {
         ll::event::EventBus::getInstance().removeListener(commandListener);
         commandListener.reset();
     }
-    std::lock_guard lock(mutex);
-    if (!lobby) return;
-    lobby->disconnect();
-    lobby.reset();
+    disconnectLobby();
 }
 
 } // namespace bedlink::signaling

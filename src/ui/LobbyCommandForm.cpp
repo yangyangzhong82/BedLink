@@ -32,8 +32,7 @@ struct FormView {
         bool announcement = state.at("announcement").get<bool>();
         auto message = state.at("retryMessage").get<std::string>();
         if (message.empty()) {
-            message = online ? label("page.online") : state.at("status") == "offline"
-                ? label("lobby.offline") : label("page.connecting");
+            message = label("page." + state.at("status").get<std::string>());
         }
         if (!room.empty()) message += "\n" + label("page.room_id") + "  " + room;
         if (pending) message += "\n" + label("form.pending");
@@ -62,7 +61,8 @@ void runAction(std::weak_ptr<FormView> view, std::function<std::string()> action
         try {
             result = action();
         } catch (std::exception const& e) {
-            result = tr("lobby.error", e.what());
+            logger.warn(tr("lobby.error", e.what()));
+            result = tr("lobby.request_failed");
         }
         ll::thread::ServerThreadExecutor::getDefault().execute([view, result = std::move(result)] {
             if (auto current = view.lock()) {
@@ -86,7 +86,7 @@ void showForm(Player& player) {
     form->label(view->status)
         .label(view->notice)
         .button(label("form.connect"), [view] {
-            runAction(view, [] { return label(signaling::connectLobby() ? "page.online" : "page.connecting"); });
+            runAction(view, [] { return label(signaling::connectLobby()); });
         })
         .button(label("form.refresh"), [view] {
             view->notice.setData("");

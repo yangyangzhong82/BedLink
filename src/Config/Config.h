@@ -12,11 +12,11 @@ struct Config {
     ll::io::LogLevel logLevel                 = ll::io::LogLevel::Info;
     std::string      language                 = "zh_CN";
 
-    // 中心信令服务器 WebSocket 地址（ws:// 或 wss://）
-    std::string      signalingUrl             = "wss://lobby.example.com/ws";
+    // 中心信令服务器 WebSocket 地址（ws:// 或 wss://），留空时不连接大厅
+    std::string      signalingUrl             = "";
     // 大厅显示名，留空使用游戏内玩家名
     std::string      displayName              = "";
-    // 游戏启动后自动连接中心服
+    // 游戏启动后自动连接已配置的中心服
     bool             autoConnect              = true;
     // 断线重连基础间隔（毫秒），指数退避上限 30s
     int              reconnectBaseMs          = 2000;
