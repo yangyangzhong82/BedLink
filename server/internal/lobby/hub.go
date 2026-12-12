@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	heartbeat = 5 * time.Second
-	grantTTL  = 10 * time.Minute
-	maxSignal = 64 * 1024
+	heartbeat      = 5 * time.Second
+	grantTTL       = 10 * time.Minute
+	reservationTTL = 120 * time.Second
+	maxSignal      = 64 * 1024
 
 	shutdownReason = "server_shutdown"
 )
@@ -270,10 +271,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer h.mu.Unlock()
 		if c.lobbyRTT == nil || *c.lobbyRTT != ms {
 			c.lobbyRTT = &ms
-			if r := c.room; r != nil && r.host == c {
-				r.info.HostLobbyRTT = c.lobbyRTT
-				h.publish(r)
-			}
+		}
+		if r := c.room; r != nil && r.host == c && r.updateTimer == nil && r.shouldPublishRTT(ms) {
+			h.publish(r)
 		}
 		return nil
 	})
@@ -358,7 +358,10 @@ func (h *Hub) handle(c *client, req request) {
 		c.sessionID = rand.Text()
 		h.peers[id.NetworkID] = c
 		c.logger.Info("lobby session established", "network_id", c.NetworkID)
-		c.send("welcome", req.ReqID, fields{"sessionId": c.sessionID, "heartbeatIntervalMs": heartbeat.Milliseconds(), "stunServers": h.stun, "worldUpdates": true})
+		c.send("welcome", req.ReqID, fields{
+			"sessionId": c.sessionID, "heartbeatIntervalMs": heartbeat.Milliseconds(), "stunServers": h.stun,
+			"worldUpdates": true, "worldUpdateAck": true,
+		})
 	case "ping":
 		var p struct {
 			ClientTs int64 `json:"clientTs"`
@@ -366,9 +369,10 @@ func (h *Hub) handle(c *client, req request) {
 		if decode(c, req, &p) {
 			if r := c.room; r != nil && r.host == c {
 				expired := false
-				for guest := range r.reserved {
-					if !time.Now().Before(r.guests[guest]) {
-						h.removeGuest(r, guest, "grant_expired")
+				now := time.Now()
+				for guest, deadline := range r.reserved {
+					if !now.Before(deadline) {
+						h.removeGuest(r, guest, "reservation_expired")
 						expired = true
 					}
 				}

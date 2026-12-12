@@ -25,6 +25,8 @@ struct Frames {
     bool                    writing = false;
     Clock::time_point       writeDeadline;
     bool                    closed = false;
+    bool                    serverClosed = false;
+    bool                    sendQueueFull = false;
 
     // 持锁领取唯一的写任务。归还任务和检查空队列在同一把锁内完成。
     bool startWrite() {
@@ -97,8 +99,12 @@ struct WsClient::Impl {
                 queue->closed = true;
             }
         });
-        socket.Closed([queue = frames](auto const&, auto const&) {
+        socket.Closed([queue = frames](auto const&, WebSocketClosedEventArgs const& args) {
             std::lock_guard lock(queue->mutex);
+            if (queue->closed) return;
+            auto code = args.Code();
+            // 正常关闭、服务离开和服务重启。
+            queue->serverClosed = code == 1000 || code == 1001 || code == 1012;
             queue->closed = true;
         });
         connecting = socket.ConnectAsync(uri);
@@ -123,7 +129,11 @@ bool WsClient::send(std::string message) {
     auto queue = mImpl->frames;
     {
         std::lock_guard lock(queue->mutex);
-        if (queue->closed || queue->outgoing.size() >= 128) return false;
+        if (queue->closed) return false;
+        if (queue->outgoing.size() >= 128) {
+            queue->sendQueueFull = true;
+            return false;
+        }
         queue->outgoing.push_back(std::move(message));
         if (!queue->startWrite()) return true;
     }
@@ -131,12 +141,12 @@ bool WsClient::send(std::string message) {
     return true;
 }
 
-bool WsClient::poll() {
+WsClient::PollStatus WsClient::poll() {
     auto& s = *mImpl;
     if (s.connecting) {
         if (s.connecting.Status() == AsyncStatus::Started) {
-            if (Clock::now() >= s.deadline) throw std::runtime_error("WebSocket connect timed out after 10 seconds");
-            return true;
+            if (Clock::now() >= s.deadline) return PollStatus::ConnectTimeout;
+            return PollStatus::Active;
         }
         s.connecting.GetResults();
         s.connecting = nullptr;
@@ -150,10 +160,17 @@ bool WsClient::poll() {
         if (start) Frames::drain(s.frames);
     }
     std::lock_guard lock(s.frames->mutex);
-    if (s.frames->closed) return false;
-    if (s.frames->writing && Clock::now() >= s.frames->writeDeadline)
-        throw std::runtime_error("WebSocket write timed out after 5 seconds");
-    return true;
+    if (s.frames->closed) return s.frames->serverClosed ? PollStatus::ServerClosed : PollStatus::ConnectionLost;
+    if (s.frames->writing && Clock::now() >= s.frames->writeDeadline) return PollStatus::WriteTimeout;
+    return PollStatus::Active;
+}
+
+bool WsClient::takeSendQueueError() {
+    auto& frames = *mImpl->frames;
+    std::lock_guard lock(frames.mutex);
+    bool full = frames.sendQueueFull;
+    frames.sendQueueFull = false;
+    return full;
 }
 
 bool WsClient::popReceived(std::string& message) {

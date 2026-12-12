@@ -134,7 +134,7 @@ function find(tree, type, text) {
     assert.fail('Missing ' + type + ': ' + (text || ''));
 }
 const room = {roomId:'123', roomName:'Test', hostName:'Host', playerNames:['Host'], currentPlayers:1, maxPlayers:2};
-const online = {status:'online', rooms:[room], hosting:true, address:'ws://localhost/ws', autoConnect:true};
+const online = {status:'online', rooms:[room], canCreate:true, createBlockedReason:'', address:'ws://localhost/ws', autoConnect:true};
 async function check(file) {
     const h = harness(file), {api} = h;
     const l = JSON.parse(read('lang/zh_CN.json'));

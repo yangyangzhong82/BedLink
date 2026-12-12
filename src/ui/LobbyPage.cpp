@@ -63,6 +63,7 @@ std::string loadScript(std::string const& path) {
           "online",
           "offline",
           "connecting",
+          "retrying",
           "unconfigured",
           "configure",
           "connect",
@@ -90,7 +91,19 @@ std::string loadScript(std::string const& path) {
           "full",
           "room_id",
           "close_room",
-          "need_host"}) {
+          "diagnostics",
+          "diag_connection",
+          "diag_last_error",
+          "diag_reconnect",
+          "diag_no_reconnect",
+          "diag_room_status",
+          "diag_no_room",
+          "diag_joining",
+          "diag_leaving",
+          "diag_guest",
+          "diag_turn",
+          "diag_turn_received",
+          "diag_turn_missing"}) {
         labels[key] = tr(std::string("page.") + key);
     }
     for (auto key : {"address", "auto", "apply"}) labels[key] = tr(std::string("settings.") + key);

@@ -28,19 +28,16 @@ struct FormView {
         auto const& room = state.at("room").get_ref<std::string const&>();
         bool online = state.at("status") == "online";
         bool pending = state.at("pending").get<bool>();
-        bool hosting = state.at("hosting").get<bool>();
-        bool announcement = state.at("announcement").get<bool>();
         auto message = state.at("retryMessage").get<std::string>();
         if (message.empty()) {
             message = label("page." + state.at("status").get<std::string>());
         }
+        auto const& blockedReason = state.at("createBlockedReason").get_ref<std::string const&>();
+        if (!blockedReason.empty() && blockedReason != message) message += "\n" + blockedReason;
         if (!room.empty()) message += "\n" + label("page.room_id") + "  " + room;
-        if (pending) message += "\n" + label("form.pending");
-        if (online && room.empty() && !hosting) message += "\n" + label("page.need_host");
-        if (online && hosting && room.empty() && !announcement) message += "\n" + label("form.waiting_world");
         if (auto error = state.at("error").get<std::string>(); !error.empty()) message += "\n" + error;
         status.setData(std::move(message));
-        canCreate.setData(online && hosting && announcement && room.empty() && !pending);
+        canCreate.setData(state.at("canCreate").get<bool>());
         canLeave.setData(online && !room.empty() && !pending);
         leaveLabel.setData(label(state.at("host").get<bool>() ? "page.close_room" : "page.leave"));
 

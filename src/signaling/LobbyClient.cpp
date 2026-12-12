@@ -53,6 +53,9 @@ using Json  = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+// 由大厅互斥锁保护，只保留可展示给玩家的本地化键。
+std::string_view lastErrorKey;
+
 std::atomic_bool guestExited{false};
 std::atomic<ClientInstance*> guestClient{nullptr};
 
@@ -92,9 +95,17 @@ std::string frame(std::string_view type, Json payload, std::string_view request 
     return msg.dump();
 }
 
-std::string_view lobbyErrorKey(std::string_view code) {
+std::string_view lobbyErrorKey(std::string_view code, std::string_view detail, std::string_view request, bool host) {
     if (code == "ROOM_FULL") return "lobby.room_full";
+    if (code == "PEER_OFFLINE" || (code == "ROOM_NOT_FOUND" && detail == "Host disconnected")) {
+        return host ? "lobby.guest_offline" : "lobby.host_offline";
+    }
     if (code == "ROOM_NOT_FOUND") return "lobby.room_not_found";
+    if (code == "SIGNAL_UNAUTHORIZED" && detail == "Room signaling grant expired") return "lobby.grant_expired";
+    if (code == "UNKNOWN_TYPE") return "lobby.unsupported_feature";
+    if (code == "INVALID_REQUEST" && (request == "create" || request.starts_with("update-"))) {
+        return "lobby.world_rejected";
+    }
     if (code == "PROTOCOL_MISMATCH") return "lobby.protocol_mismatch";
     if (code == "ALREADY_IN_ROOM") return "lobby.already_in_room";
     if (code == "HOST_ALREADY_ACTIVE") return "lobby.host_already_active";
@@ -108,18 +119,33 @@ struct LobbyError : std::runtime_error {
     std::string_view key;
 };
 
+std::optional<network::WorldAnnouncement> worldForRoomCreation(uint64_t hostId);
+
+struct Publication {
+    uint64_t session;
+    std::string name, lastRoom;
+};
+
 struct Lobby {
     network::SignalingRouter&                      router = network::SignalingRouter::getInstance();
     std::shared_ptr<WsClient>                      socket;
     std::map<std::string, Json>                    rooms;
     std::vector<std::string>                       stunServers;
     std::string                                    serverError;
+    std::string_view                               syncError;
+    bool                                           hasTurnConfig = false;
     std::string                                    room, pending, requestedRoom;
+    bool                                           hasLocalPlayer = false;
     std::optional<WorldJoin>                       worldJoin;
     std::shared_ptr<bool>                          joinCancelled;
     bool                                           host = false, ready = false, connectionLogged = false;
-    bool                                           worldUpdates = false;
-    std::optional<network::WorldAnnouncement>      advertised;
+    std::optional<Publication>                    publication;
+    std::string                                    publishNotice;
+    bool                                           worldUpdates = false, updateAck = false;
+    std::optional<network::WorldAnnouncement>      advertised, inFlight;
+    uint64_t                                       updateSequence = 0;
+    std::string                                    updateRequest;
+    Clock::time_point                              updateDeadline{}, retryUpdate{}, refreshUpdate{};
     uint64_t                                       localId     = 0;
     uint64_t                                       browseId    = std::uniform_int_distribution<uint64_t>(1)(random);
     int                                            protocol    = ll::getNetworkProtocolVersion();
@@ -146,7 +172,14 @@ struct Lobby {
         pending.clear();
         requestedRoom.clear();
         host = false;
+        publication.reset();
+        publishNotice.clear();
         advertised.reset();
+        inFlight.reset();
+        updateRequest.clear();
+        retryUpdate = {};
+        syncError = {};
+        hasTurnConfig = false;
     }
 
     void disconnect() {
@@ -160,13 +193,60 @@ struct Lobby {
         connectionLogged = false;
     }
 
+    void setError(std::string_view key) {
+        lastErrorKey = key;
+        serverError = tr(key);
+    }
+
     void send(std::string_view type, Json payload, std::string_view request = {}) {
         if (!socket->send(frame(type, std::move(payload), request))) {
-            throw LobbyError("lobby.connect_failed", "WebSocket send queue unavailable");
+            lastErrorKey = "lobby.send_queue_unavailable";
+            throw LobbyError(lastErrorKey, "WebSocket send queue unavailable");
         }
     }
 
-    std::vector<NetherNet::StunRelayServer> relayServers(Json const& payload) const {
+    void publishWorld(std::string const& name, network::WorldAnnouncement world) {
+        send("room.create", {{"hostNetherNetId", localId}, {"roomName", name},
+                             {"hostName", lobbyPlayerName()}, {"worldName", world.name}, {"gameMode", world.mode},
+                             {"currentPlayers", world.players}, {"playerNames", world.playerNames},
+                             {"region", config.defaultRegion}, {"maxPlayers", world.capacity}}, "create");
+        inFlight = std::move(world);
+        awaitReply("create");
+        serverError.clear();
+    }
+
+    void retryWorldUpdate(std::string_view key) {
+        lastErrorKey = syncError = key;
+        inFlight.reset();
+        advertised.reset();
+        updateRequest.clear();
+        retryUpdate = Clock::now() + 5s;
+    }
+
+    void syncWorld(Clock::time_point now) {
+        if (inFlight) {
+            if (now >= updateDeadline) retryWorldUpdate("lobby.sync_retry");
+            return;
+        }
+        if (now < retryUpdate) return;
+        auto current = network::getWorldAnnouncement(localId);
+        if (!current || (current == advertised && (updateAck || now < refreshUpdate))) return;
+        updateRequest = "update-" + std::to_string(++updateSequence);
+        send("room.update", {{"roomId", room}, {"worldName", current->name}, {"gameMode", current->mode},
+                             {"currentPlayers", current->players}, {"maxPlayers", current->capacity},
+                             {"connectedPeers", current->peers}, {"playerNames", current->playerNames}}, updateRequest);
+        if (updateAck) {
+            inFlight = std::move(current);
+            updateDeadline = now + 10s;
+        } else {
+            // 旧中心服不回执，定期重发完整状态以修正可能的偏差。
+            advertised = std::move(current);
+            refreshUpdate = now + 60s;
+            retryUpdate = {};
+        }
+    }
+
+    std::vector<NetherNet::StunRelayServer> relayServers(Json const& payload) {
         std::vector<NetherNet::StunRelayServer> servers;
         auto ice = payload.find("iceServers");
         if (ice != payload.end() && !ice->is_null()) {
@@ -181,6 +261,10 @@ struct Lobby {
                 else for (auto const& url : urls) append(url.get_ref<std::string const&>());
             }
         }
+        hasTurnConfig = std::ranges::any_of(servers, [](auto const& server) {
+            auto const* uri = server.mUri.c_str();
+            return _strnicmp(uri, "turn:", 5) == 0 || _strnicmp(uri, "turns:", 6) == 0;
+        });
         if (servers.empty()) {
             auto append = [&](std::string const& uri) {
                 if (!uri.empty() && !std::ranges::any_of(servers, [&](auto const& s) { return s.mUri == uri; })) {
@@ -224,16 +308,28 @@ struct Lobby {
         auto        req  = message.value("reqId", std::string{});
         if (type == "error") {
             auto code = p.at("code").get<std::string>();
-            auto key = lobbyErrorKey(code);
+            // 现有中心服对部分原因共用错误码，细分时只匹配其固定文本。
+            auto detail = p.find("message");
+            auto key = lobbyErrorKey(code, detail != p.end() && detail->is_string()
+                                               ? std::string_view(detail->get_ref<std::string const&>())
+                                               : std::string_view{}, req, host);
             if (!ready) throw LobbyError(key, tr("lobby.handshake_rejected", code));
             logger.warn(tr("lobby.error", code));
+            if (req.starts_with("update-")) {
+                if (req == updateRequest) retryWorldUpdate(key);
+                return;
+            }
             if (req == "bind_guest" && joinCancelled) {
-                serverError = tr(code == "UNKNOWN_TYPE" ? "lobby.update_server" : key);
+                setError(key);
                 *joinCancelled = true;
             } else if (!joinCancelled || !*joinCancelled) {
-                serverError = tr(key);
+                setError(key);
             }
             if (req == pending) {
+                if (req == "create") {
+                    publication.reset();
+                    inFlight.reset();
+                }
                 pending.clear();
                 requestedRoom.clear();
             }
@@ -250,6 +346,7 @@ struct Lobby {
             stunServers = stun != p.end() && !stun->is_null() ? stun->get<std::vector<std::string>>()
                                                             : std::vector<std::string>{};
             worldUpdates = p.value("worldUpdates", false);
+            updateAck = p.value("worldUpdateAck", false);
             retry     = base;
             ready     = true;
             serverError.clear();
@@ -280,7 +377,13 @@ struct Lobby {
             auto id = p.at("roomId").get<std::string>();
             if (p.at("op") == "remove") {
                 rooms.erase(id);
-                if (id == room) clearRoom();
+                if (id == room) {
+                    if (!host && pending != "leave") {
+                        bool hostOffline = p.value("reason", std::string{}) == "host_offline";
+                        setError(hostOffline ? "lobby.host_offline" : "lobby.room_not_found");
+                    }
+                    clearRoom();
+                }
             } else if (p.at("op") == "upsert") {
                 auto const& item = p.at("room");
                 item.at("roomName").get_ref<std::string const&>();
@@ -288,6 +391,13 @@ struct Lobby {
             }
         } else if (type == "room.created" && req == "create" && pending == req) {
             enterRoom(p.at("roomId").get<std::string>(), true);
+            if (!publication->lastRoom.empty() && publication->lastRoom != room) {
+                publishNotice = tr("lobby.republished", room);
+                logger.info("{}", publishNotice);
+            }
+            publication->lastRoom = room;
+            advertised = std::exchange(inFlight, std::nullopt);
+            refreshUpdate = Clock::now() + 60s;
         } else if (type == "room.join_approved" && req == "join" && pending == req && p.at("roomId") == requestedRoom) {
             auto peer = p.at("hostNetherNetId").get<uint64_t>();
             auto ttl  = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
@@ -305,7 +415,12 @@ struct Lobby {
             joinCancelled = join.cancelled;
             worldJoin = std::move(join);
         } else if (!room.empty() && p.value("roomId", std::string{}) == room) {
-            if (type == "room.guest_bound" && !host) {
+            if (type == "room.updated" && host && inFlight && req == updateRequest) {
+                advertised = std::exchange(inFlight, std::nullopt);
+                updateRequest.clear();
+                retryUpdate = {};
+                syncError = {};
+            } else if (type == "room.guest_bound" && !host) {
                 localId = p.at("guestNetherNetId").get<uint64_t>();
             } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
@@ -322,6 +437,7 @@ struct Lobby {
                     p.at("messageId").get_ref<std::string const&>()
                 );
             } else if (type == "room.closed" || type == "room.left") {
+                if (type == "room.closed" && !host && pending != "leave") setError("lobby.room_not_found");
                 clearRoom();
             }
         }
@@ -374,9 +490,19 @@ struct Lobby {
             logger.info(tr("lobby.hello_queued", gameVersion, version ? version->to_string() : "", protocol));
             deadline = now + 15s;
         }
-        if (!socket->poll()) {
-            throw LobbyError(ready ? "lobby.connection_lost" : "lobby.connect_failed", "WebSocket closed by remote server");
+        switch (socket->poll()) {
+        case WsClient::PollStatus::ConnectTimeout:
+            throw LobbyError("lobby.connect_failed", "WebSocket connect timed out after 10 seconds");
+        case WsClient::PollStatus::ServerClosed:
+            throw LobbyError("lobby.server_closed", "WebSocket closed by remote server");
+        case WsClient::PollStatus::ConnectionLost:
+            throw LobbyError(ready ? "lobby.connection_lost" : "lobby.connect_failed", "WebSocket connection lost");
+        case WsClient::PollStatus::WriteTimeout:
+            throw LobbyError("lobby.send_queue_unavailable", "WebSocket write timed out after 5 seconds");
+        case WsClient::PollStatus::Active:
+            break;
         }
+        if (socket->takeSendQueueError()) setError("lobby.send_queue_unavailable");
         if (socket->connected() && !connectionLogged) {
             connectionLogged = true;
             logger.info(tr("lobby.websocket_open"));
@@ -388,18 +514,19 @@ struct Lobby {
             receiveFrame(msg);
             if (Clock::now() >= receiveUntil) break;
         }
+        if (ready && publication && room.empty() && pending.empty()) {
+            if (network::getHostingSession(localId) != publication->session) {
+                publication.reset();
+            } else if (auto world = worldForRoomCreation(localId)) {
+                publishWorld(publication->name, std::move(*world));
+            }
+        }
         if (host && pending.empty()) {
-            if (hosting != localId) {
+            if (!publication || network::getHostingSession(localId) != publication->session) {
                 send("room.close", {{"roomId", room}}, "leave");
                 awaitReply("leave");
             } else if (worldUpdates) {
-                auto current = network::getWorldAnnouncement(localId);
-                if (current && current != advertised) {
-                    send("room.update", {{"roomId", room}, {"worldName", current->name}, {"gameMode", current->mode},
-                                         {"currentPlayers", current->players}, {"maxPlayers", current->capacity},
-                                         {"connectedPeers", current->peers}, {"playerNames", current->playerNames}});
-                    advertised = std::move(current);
-                }
+                syncWorld(now);
             }
         }
         if (joinCancelled && (*joinCancelled || guestExited.exchange(false)) && pending.empty()) {
@@ -436,8 +563,13 @@ struct Lobby {
     }
 
     void failed(std::string_view key, std::string const& reason) {
+        // 只恢复已获确认且未主动关闭的发布，不复用旧房间的路由或客机授权。
+        auto previous = std::move(publication);
         disconnect();
-        serverError = tr(key);
+        if (previous && !previous->lastRoom.empty() && network::getHostingSession(localId) == previous->session) {
+            publication = std::move(previous);
+        }
+        setError(key);
         logger.warn(tr("lobby.retry", config.signalingUrl, reason, retry.count()));
         nextConnect = Clock::now() + retry;
         retry       = std::min(retry * 2, std::chrono::milliseconds(30000));
@@ -466,12 +598,14 @@ void tickLobby(ClientInstance& client) {
 
     std::unique_lock lock(mutex);
     if (!lobby) return;
+    // 页面和表单会从其他线程读取状态，只在客户端线程访问玩家对象。
+    lobby->hasLocalPlayer = client.getLocalPlayer() != nullptr;
     try {
         lobby->tick();
         auto join = std::exchange(lobby->worldJoin, std::nullopt);
         if (join) {
             if (client.getLocalPlayer()) {
-                lobby->serverError = tr("lobby.join_from_menu");
+                lobby->setError("lobby.join_from_menu");
                 *join->cancelled = true;
                 return;
             }
@@ -514,13 +648,26 @@ LL_TYPE_INSTANCE_HOOK(
 
 using LobbyUpdateHookRegistrar = ll::memory::HookRegistrar<LobbyUpdateHook>;
 
+std::string_view roomCreationBlockedKey(Lobby const* lobby, uint64_t& session) {
+    if (!lobby || !lobby->ready) return "lobby.offline";
+    if (!lobby->pending.empty() || !lobby->room.empty()) return "lobby.room_state";
+    session = network::getHostingSession(lobby->localId);
+    if (!session) return "lobby.need_transport";
+    return {};
+}
+
+int localWorldCapacity(uint64_t hostId, bool hasLocalPlayer) {
+    return hasLocalPlayer ? network::getHostingPlayerLimit(hostId) : 0;
+}
+
 std::optional<network::WorldAnnouncement> worldForRoomCreation(uint64_t hostId) {
     if (auto world = network::getWorldAnnouncement(hostId)) return world;
 
     // 设置页可以暂停世界更新，此时从房主客户端读取创建请求所需的信息。
     auto client = ll::service::getClientInstance();
     auto* local = client ? client->getLocalPlayer() : nullptr;
-    if (!local) return std::nullopt;
+    auto capacity = localWorldCapacity(hostId, local != nullptr);
+    if (capacity <= 0) return std::nullopt;
     auto& level = local->getLevel();
     network::WorldAnnouncement world{};
     world.name = level.getLevelData().mLevelName.get();
@@ -533,13 +680,21 @@ std::optional<network::WorldAnnouncement> worldForRoomCreation(uint64_t hostId) 
     }
     if (players.empty() && !local->mName.get().empty()) world.playerNames.push_back(local->mName.get());
     std::ranges::sort(world.playerNames);
-    world.capacity = network::getHostingPlayerLimit(hostId);
-    if (world.capacity <= 0) return std::nullopt;
+    world.capacity = capacity;
     return world;
 }
 
 std::string_view requestRoom(std::string_view command, std::string const& arg) try {
     std::lock_guard lock(mutex);
+    if (command == "create") {
+        uint64_t session = 0;
+        if (auto key = roomCreationBlockedKey(lobby.get(), session); !key.empty()) return key;
+        auto world = worldForRoomCreation(lobby->localId);
+        if (!world) return "lobby.need_announcement";
+        lobby->publishWorld(arg, std::move(*world));
+        lobby->publication = Publication{session, arg, {}};
+        return {};
+    }
     if (!lobby || !lobby->ready) {
         return "lobby.offline";
     }
@@ -548,34 +703,9 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) t
     if (!s.pending.empty() || (command == "leave" && !hasRoom) || (command != "leave" && hasRoom)) {
         return "lobby.room_state";
     }
-    auto hosting   = network::getHostingNetworkId();
     if (command == "join") {
         auto client = ll::service::getClientInstance();
         if (!client || client->getLocalPlayer()) return "lobby.join_from_menu";
-    }
-    if (command == "create" && hosting != s.localId) {
-        return "lobby.need_transport";
-    }
-    if (command == "create") {
-        auto world = worldForRoomCreation(s.localId);
-        if (!world) return "lobby.need_announcement";
-        s.send(
-            "room.create",
-            {
-                {"hostNetherNetId", s.localId               },
-                {"roomName",        arg                     },
-                {"hostName",        lobbyPlayerName()       },
-                {"worldName",       world->name             },
-                {"gameMode",        world->mode             },
-                {"currentPlayers",  world->players          },
-                {"playerNames",     world->playerNames      },
-                {"region",          config.defaultRegion    },
-                {"maxPlayers",      world->capacity         }
-        },
-            command
-        );
-        s.advertised = std::move(world);
-    } else if (command == "join") {
         s.send(
             "room.join_request",
             {
@@ -587,6 +717,7 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) t
         );
         s.requestedRoom = arg;
     } else {
+        s.publication.reset();
         s.send(
             s.host ? "room.close" : "room.leave",
             {
@@ -657,8 +788,6 @@ nlohmann::json lobbyPageState() {
     std::lock_guard lock(mutex);
     auto rooms = Json::array();
     if (lobby) for (auto const& [_, room] : lobby->rooms) rooms.push_back(room);
-    auto hosting = network::getHostingNetworkId();
-    bool hasAnnouncement = lobby && hosting == lobby->localId && network::getWorldAnnouncement(*hosting).has_value();
     std::string status = lobby ? (lobby->ready ? "online" : "connecting")
                                : (addressConfigured ? "offline" : "unconfigured");
     std::string retryMessage;
@@ -669,10 +798,43 @@ nlohmann::json lobbyPageState() {
             status = "retrying";
         }
     }
+    uint64_t session = 0;
+    auto blockedKey = roomCreationBlockedKey(lobby.get(), session);
+    if (blockedKey.empty() && !network::getWorldAnnouncement(lobby->localId)
+        && localWorldCapacity(lobby->localId, lobby->hasLocalPlayer) <= 0) {
+        blockedKey = "lobby.need_announcement";
+    }
+    std::string createBlockedReason;
+    if (blockedKey == "lobby.offline") {
+        createBlockedReason = retryMessage.empty() ? std::string(tr("page." + status)) : retryMessage;
+    } else if (blockedKey == "lobby.room_state" && !lobby->pending.empty()) {
+        createBlockedReason = tr(lobby->pending == "create" ? "page.creating_room" : "form.pending");
+    } else if (!blockedKey.empty()) {
+        createBlockedReason = tr(blockedKey);
+    }
+
+    std::string error = lobby ? lobby->serverError : "";
+    if (lobby && error.empty() && !lobby->syncError.empty()) error = tr(lobby->syncError);
+
+    std::string_view roomStatus = "diag_no_room";
+    if (lobby) {
+        if (lobby->pending == "create") roomStatus = "creating_room";
+        else if (lobby->pending == "join") roomStatus = "diag_joining";
+        else if (lobby->pending == "leave") roomStatus = "diag_leaving";
+        else if (!lobby->room.empty()) roomStatus = lobby->host ? "room_active" : "diag_guest";
+    }
+    Json diagnostics{
+        {"protocol", lobby ? lobby->protocol : ll::getNetworkProtocolVersion()},
+        {"lastError", lastErrorKey.empty() ? std::string_view{} : tr(lastErrorKey)},
+        {"roomStatus", roomStatus},
+        {"hasTurnConfig", lobby && lobby->hasTurnConfig}
+    };
     return {{"rooms", std::move(rooms)}, {"room", lobby ? lobby->room : ""}, {"pending", lobby && !lobby->pending.empty()},
-            {"host", lobby && lobby->host}, {"hosting", hosting.has_value()},
-            {"announcement", hasAnnouncement},
-            {"error", lobby ? lobby->serverError : ""}, {"status", status}, {"retryMessage", retryMessage},
+            {"host", lobby && lobby->host},
+            {"canCreate", blockedKey.empty()}, {"createBlockedReason", std::move(createBlockedReason)},
+            {"publishNotice", lobby ? lobby->publishNotice : ""},
+            {"error", std::move(error)}, {"status", status}, {"retryMessage", retryMessage},
+            {"diagnostics", std::move(diagnostics)},
             {"address", addressConfigured ? config.signalingUrl : ""}, {"autoConnect", config.autoConnect},
             {"lobbyRttMs", lobby ? lobby->lobbyRttMs : Json(nullptr)}};
 }

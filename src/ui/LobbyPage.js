@@ -54,6 +54,7 @@ const bedlinkPage = (() => {
         const h = t.createElement;
         const [state, setState] = t.useState(null);
         const [settings, setSettings] = t.useState(settingsOnly);
+        const [diagnostics, setDiagnostics] = t.useState(false);
         const [selectedId, setSelectedId] = t.useState("");
         const [address, setAddress] = t.useState("");
         const [automatic, setAutomatic] = t.useState(false);
@@ -140,7 +141,8 @@ const bedlinkPage = (() => {
             setSelectedId(id);
         }
         function back() {
-            if (settings && !settingsOnly) setSettings(false);
+            if (diagnostics) setDiagnostics(false);
+            else if (settings && !settingsOnly) setSettings(false);
             else if (selectedId) setSelectedId("");
             else close();
             setNotice("");
@@ -164,11 +166,23 @@ const bedlinkPage = (() => {
                 h("div", { onClick: e => e.stopPropagation() },
                     button(labels.room_details, open, false), roomAction(room)));
         }
-        function roomDetails(room) {
-            if (!room) return h("div", null, state && state.status === "online" ? labels.room_gone : "");
-            const field = (label, value) => h("div", { style: { ...line, padding: "0.3rem 0" } },
+        function field(label, value) {
+            return h("div", { style: { ...line, padding: "0.3rem 0" } },
                 h("div", { style: { color: "#c6c6c6", marginRight: "1rem" } }, label),
                 h("div", { style: { flexShrink: 1, wordBreak: "break-all" } }, value || "—"));
+        }
+        function diagnosticDetails() {
+            const info = state.diagnostics;
+            return h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
+                field(labels.diag_connection, labels[state.status]),
+                field(labels.protocol, info.protocol),
+                field(labels.diag_last_error, info.lastError),
+                field(labels.diag_reconnect, state.retryMessage || labels.diag_no_reconnect),
+                field(labels.diag_room_status, labels[info.roomStatus]),
+                field(labels.diag_turn, info.hasTurnConfig ? labels.diag_turn_received : labels.diag_turn_missing));
+        }
+        function roomDetails(room) {
+            if (!room) return h("div", null, state && state.status === "online" ? labels.room_gone : "");
             return h("div", { style: { padding: "0.7rem", backgroundColor: "#353638" } },
                 h("div", { style: { fontSize: "1.25rem", wordBreak: "break-all" } }, room.roomName), gap(),
                 field(labels.room_host, room.hostName), field(labels.world, room.worldName),
@@ -184,22 +198,25 @@ const bedlinkPage = (() => {
             backgroundColor: "#202122", color: "#ffffff", padding: "1rem", boxSizing: "border-box" } },
             h("div", { style: line }, h("div", { style: { width: "22%" } },
                 button(labels.back, back, busy)),
-                h("div", null, unconfigured ? labels.configure : showSettings ? labels.settings
+                h("div", null, diagnostics ? labels.diagnostics : unconfigured ? labels.configure : showSettings ? labels.settings
                     : selectedId ? labels.room_details : labels.title),
-                h("div", { style: { width: "30%" } }, showSettings || selectedId ? null : button(labels.settings, edit, !state || busy))), gap(),
-            h("div", { style: line },
-                h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
-                !showSettings && !selectedId && connectionAction
-                    ? button(connectionAction[0], () => act(connectionAction[1]), busy) : null),
-            state && state.error ? h("div", null, state.error) : null, gap(),
-            showSettings ? h("div", null,
-                h(Og, { label: labels.address, value: address,
-                    maxLength: 1024, onChange: setAddress }), gap(),
-                button(labels.auto + "  " + (automatic ? labels.on : labels.off), () => setAutomatic(!automatic), busy),
-                gap(), button(labels.apply, () => act("save", { address, automatic }), busy, "primary"))
-            : h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
-                selectedId ? roomDetails(selected) : rooms.length ? rooms.map(roomRow)
-                    : h("div", null, state && state.status === "online" ? labels.empty : "")),
+                h("div", { style: { width: "30%" } }, diagnostics || showSettings || selectedId
+                    ? null : button(labels.settings, edit, !state || busy))), gap(),
+            diagnostics ? diagnosticDetails() : h(t.Fragment, null,
+                h("div", { style: line },
+                    h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
+                    !showSettings && !selectedId && connectionAction
+                        ? button(connectionAction[0], () => act(connectionAction[1]), busy) : null,
+                    !selectedId ? button(labels.diagnostics, () => { setNotice(""); setDiagnostics(true); }, !state || busy) : null),
+                state && state.error ? h("div", null, state.error) : null, gap(),
+                showSettings ? h("div", null,
+                    h(Og, { label: labels.address, value: address,
+                        maxLength: 1024, onChange: setAddress }), gap(),
+                    button(labels.auto + "  " + (automatic ? labels.on : labels.off), () => setAutomatic(!automatic), busy),
+                    gap(), button(labels.apply, () => act("save", { address, automatic }), busy, "primary"))
+                : h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
+                    selectedId ? roomDetails(selected) : rooms.length ? rooms.map(roomRow)
+                        : h("div", null, state && state.status === "online" ? labels.empty : ""))),
             h("div", null, notice));
     }
 
@@ -260,11 +277,8 @@ const bedlinkPage = (() => {
 
         const activeRoom = !!(state && state.host && state.room);
         const room = activeRoom && state.rooms.find(entry => entry.roomId === state.room);
-        const canCreate = !!(state && state.status === "online" && state.hosting && !state.room && !state.pending);
-        const status = busy || (state && state.pending) ? labels.creating_room
-            : state && state.error ? state.error
-            : state && !state.hosting ? labels.need_host
-            : state ? state.retryMessage || labels[state.status] : labels.loading;
+        const canCreate = state && state.canCreate;
+        const status = state ? state.createBlockedReason || labels[state.status] : labels.loading;
         const gap = () => h("div", { style: { height: "16px" } });
         const button = (text, onClick, disabled, primary = false) =>
             h(Cg, { onClick, disabled: !!disabled, variant: primary ? "primary" : "secondary" }, text);
@@ -274,7 +288,7 @@ const bedlinkPage = (() => {
             h("div", { style: { wordBreak: "break-all" } }, activeRoom ? (room ? room.roomName : name.trim() || labels.room_name) : labels.create_room), gap(),
             activeRoom
                 ? h("div", null,
-                    h("div", null, labels.room_active), gap(),
+                    h("div", { style: { wordBreak: "break-all" } }, state.publishNotice || labels.room_active), gap(),
                     room ? h("div", null,
                         h("div", { style: { wordBreak: "break-all" } }, labels.room_host + "  " + room.hostName),
                         h("div", null, labels.room_players + "  " + room.currentPlayers + " / " + room.maxPlayers),

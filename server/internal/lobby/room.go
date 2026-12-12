@@ -32,9 +32,10 @@ type room struct {
 	// 成员随大厅连接保留，信令授权有独立的过期时间。
 	guests map[*client]time.Time
 	// 有世界人数上报时，仅未进世界的申请需要额外预留名额。
-	reported    bool
-	reserved    map[*client]bool
-	updateTimer *time.Timer
+	reported       bool
+	reserved       map[*client]time.Time
+	updateTimer    *time.Timer
+	lastRTTPublish time.Time
 }
 
 func validPlayerNames(names []string) bool {
@@ -67,7 +68,18 @@ func (r *room) refreshOccupancy() {
 	}
 }
 
+// 只有延迟变化时才限频，其他房间更新直接带上最新测量值。
+func (r *room) shouldPublishRTT(ms int64) bool {
+	if r.info.HostLobbyRTT == nil {
+		return true
+	}
+	diff := ms - *r.info.HostLobbyRTT
+	return (diff >= 10 || diff <= -10) && time.Since(r.lastRTTPublish) >= 15*time.Second
+}
+
 func (h *Hub) publish(r *room) {
+	r.info.HostLobbyRTT = r.host.lobbyRTT
+	r.lastRTTPublish = time.Now()
 	r.refreshOccupancy()
 	h.broadcast(fields{"op": "upsert", "roomId": r.info.ID, "room": r.info})
 }
@@ -203,11 +215,11 @@ func (h *Hub) create(c *client, req request) {
 			Version: c.Version, Protocol: c.Protocol, Capacity: p.Capacity, Region: p.Region, Tags: p.Tags,
 			HostLobbyRTT: c.lobbyRTT,
 		},
-		host: c, guests: make(map[*client]time.Time),
+		host: c, guests: make(map[*client]time.Time), lastRTTPublish: time.Now(),
 	}
 	if p.Players != nil {
 		r.reported = true
-		r.reserved = make(map[*client]bool)
+		r.reserved = make(map[*client]time.Time)
 		r.info.Players = *p.Players
 	}
 	h.rooms[r.info.ID] = r
@@ -247,12 +259,16 @@ func (h *Hub) updateRoom(c *client, req request) {
 		connected[id] = struct{}{}
 	}
 	for guest := range r.guests {
+		_, reserved := r.reserved[guest]
 		if _, ok := connected[guest.NetworkID]; ok {
-			changed = changed || r.reserved[guest]
+			changed = changed || reserved
 			delete(r.reserved, guest)
-		} else if !r.reserved[guest] {
+		} else if !reserved {
 			h.removeGuest(r, guest, "world_update")
 		}
+	}
+	if req.ReqID != "" {
+		c.send("room.updated", req.ReqID, fields{"roomId": r.info.ID})
 	}
 	if changed {
 		// 容量立即生效，展示更新合并到同一个短窗口。
@@ -310,9 +326,10 @@ func (h *Hub) join(c *client, req request) {
 		}
 		newMember := c.room == nil
 		c.room = r
-		r.guests[c] = time.Now().Add(grantTTL)
+		now := time.Now()
+		r.guests[c] = now.Add(grantTTL)
 		if r.reported && newMember {
-			r.reserved[c] = true
+			r.reserved[c] = now.Add(reservationTTL)
 		}
 		c.send("room.join_approved", req.ReqID, fields{
 			"roomId": r.info.ID, "hostNetherNetId": r.host.NetworkID, "roomName": r.info.Name,
@@ -404,7 +421,11 @@ func (h *Hub) leave(c *client, reason string) {
 		for guest := range r.guests {
 			guest.room = nil
 		}
-		h.broadcast(fields{"op": "remove", "roomId": r.info.ID})
+		removal := fields{"op": "remove", "roomId": r.info.ID}
+		if reason != "requested" && reason != shutdownReason {
+			removal["reason"] = "host_offline"
+		}
+		h.broadcast(removal)
 		return
 	}
 	delete(r.guests, c)

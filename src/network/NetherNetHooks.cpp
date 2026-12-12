@@ -32,6 +32,7 @@ namespace {
 // 0 表示当前未托管
 std::atomic<uint64_t> gHostingId{0};
 std::mutex announcementMutex;
+uint64_t hostingSession = 0;
 int hostingPlayerLimit = 0;
 std::optional<WorldAnnouncement> announcement;
 
@@ -141,6 +142,7 @@ LL_TYPE_INSTANCE_HOOK(
                 std::lock_guard lock(announcementMutex);
                 announcement.reset();
                 hostingPlayerLimit = definition.maxNumPlayers;
+                ++hostingSession;
                 gHostingId = *id;
             }
             logger.info(tr("network.host_started", *id));
@@ -214,6 +216,11 @@ void refreshWorldAnnouncement() {
 std::optional<WorldAnnouncement> getWorldAnnouncement(uint64_t hostId) {
     std::lock_guard lock(announcementMutex);
     return gHostingId == hostId ? announcement : std::nullopt;
+}
+
+uint64_t getHostingSession(uint64_t hostId) {
+    std::lock_guard lock(announcementMutex);
+    return hostId && gHostingId == hostId ? hostingSession : 0;
 }
 
 int getHostingPlayerLimit(uint64_t hostId) {
