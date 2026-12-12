@@ -23,6 +23,7 @@ Minecraft Bedrock 客户端多人联机大厅模组（LeviLamina Client）。无
 
 | 命令 | 说明 |
 | :--- | :--- |
+| `/bedlink` | 在自己的本地世界打开 DDUI 操作表单，可连接大厅、查看房间、创建或关闭房间，以及修改大厅设置 |
 | `/bedlink connect` | 手动连接大厅（关闭自动连接时使用） |
 | `/bedlink list` | 查看已同步的房间 ID 和房间名 |
 | `/bedlink create <房间名>` | 将当前已开启多人联机的本地世界发布到大厅 |

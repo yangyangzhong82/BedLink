@@ -4,15 +4,17 @@
 #include "network/SignalingRouter.h"
 
 #include "ll/api/memory/Hook.h"
+#include "ll/api/service/Bedrock.h"
 
 #include "mc/deps/nether_net/SimpleNetworkInterfaceImpl.h"
 #include "mc/network/ClientNetherNetConnector.h"
+#include "mc/network/ConnectionDefinition.h"
 #include "mc/network/GameConnectionInfo.h"
 #include "mc/network/NetherNetTransportFactory.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/world/actor/player/Player.h"
-#include "mc/world/level/ILevel.h"
+#include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelData.h"
 #include "mc/network/ServerNetherNetConnector.h"
 
@@ -30,8 +32,33 @@ namespace {
 // 0 表示当前未托管
 std::atomic<uint64_t> gHostingId{0};
 std::mutex announcementMutex;
-uint64_t announcementId = 0;
+int hostingPlayerLimit = 0;
 std::optional<WorldAnnouncement> announcement;
+
+void sampleWorld(uint64_t id, ILevel& level, ServerNetworkHandler* handler) {
+    std::string world = level.getLevelData().mLevelName.get();
+    if (world.empty() && handler) world = handler->mServerName.get();
+    if (world.empty()) world = tr("lobby.local_world");
+    int capacity = handler ? handler->mMaxNumPlayers : getHostingPlayerLimit(id);
+    if (capacity <= 0) return;
+    WorldAnnouncement current{std::move(world), std::string(magic_enum::enum_name(level.getDefaultGameType())),
+                              level.getActivePlayerCount(), capacity, {}, {}};
+    level.forEachPlayer([&](Player& player) {
+        auto const& name = player.mName.get();
+        if (!name.empty()) current.playerNames.push_back(name);
+        auto const& address = player.getNetworkIdentifier();
+        if (address.mType == NetworkIdentifier::Type::NetherNet) {
+            if (auto peer = toP2PId(address.mNetherNetId)) current.peers.push_back(*peer);
+        }
+        return true;
+    });
+    std::ranges::sort(current.peers);
+    std::ranges::sort(current.playerNames);
+    std::lock_guard lock(announcementMutex);
+    if (id != gHostingId.load()) return;
+    hostingPlayerLimit = capacity;
+    announcement = std::move(current);
+}
 
 LL_TYPE_INSTANCE_HOOK(
     HostWorldTickHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
@@ -45,28 +72,18 @@ LL_TYPE_INSTANCE_HOOK(
     auto now = Clock::now();
     if (now < nextSample) return;
     nextSample = now + std::chrono::seconds(1);
-    auto level = this->mLevel.get().get();
-    if (level) {
-        auto const& world = level->getLevelData().mLevelName.get();
-        auto mode = magic_enum::enum_name(level->getDefaultGameType());
-        int capacity = this->mMaxNumPlayers;
-        if (world.empty()) return;
-        WorldAnnouncement current{world, std::string(mode), level->getActivePlayerCount(),
-                                  capacity > 0 ? capacity : config.defaultMaxPlayers, {}, {}};
-        level->forEachPlayer([&](Player& player) {
-            auto const& name = player.mName.get();
-            if (!name.empty()) current.playerNames.push_back(name);
-            auto const& address = player.getNetworkIdentifier();
-            if (address.mType == NetworkIdentifier::Type::NetherNet) {
-                if (auto peer = toP2PId(address.mNetherNetId)) current.peers.push_back(*peer);
-            }
-            return true;
-        });
-        std::ranges::sort(current.peers);
-        std::ranges::sort(current.playerNames);
-        std::lock_guard lock(announcementMutex);
-        announcementId = id;
-        announcement = std::move(current);
+    refreshWorldAnnouncement();
+}
+
+// /setmaxplayers 写入实际生效的上限后会立即刷新原版世界公告。
+LL_TYPE_INSTANCE_HOOK(
+    HostAnnouncementHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::updateServerAnnouncement, void
+) {
+    origin();
+    auto id = gHostingId.load();
+    if (id && this->mMaxNumPlayers != getHostingPlayerLimit(id)) {
+        if (auto level = this->mLevel.get().get()) sampleWorld(id, *level, this);
     }
 }
 
@@ -120,7 +137,12 @@ LL_TYPE_INSTANCE_HOOK(
     bool ok = origin(definition, keys);
     if (ok) {
         if (auto id = toP2PId(this->mNetworkID.get())) {
-            gHostingId = *id;
+            {
+                std::lock_guard lock(announcementMutex);
+                announcement.reset();
+                hostingPlayerLimit = definition.maxNumPlayers;
+                gHostingId = *id;
+            }
             logger.info(tr("network.host_started", *id));
         }
     }
@@ -135,10 +157,13 @@ LL_TYPE_INSTANCE_HOOK(
     void
 ) {
     auto id = toP2PId(this->mNetworkID.get());
-    if (id && gHostingId.compare_exchange_strong(*id, 0)) {
+    if (id) {
         std::lock_guard lock(announcementMutex);
-        if (announcementId == *id) announcement.reset();
-        logger.info(tr("network.host_stopped"));
+        if (gHostingId == *id) {
+            gHostingId = 0;
+            announcement.reset();
+            logger.info(tr("network.host_stopped"));
+        }
     }
     origin();
 }
@@ -160,7 +185,8 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 using NetherNetHookRegistrar = ll::memory::HookRegistrar<
-    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook, HostWorldTickHook>;
+    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook, HostWorldTickHook,
+    HostAnnouncementHook>;
 
 } // namespace
 
@@ -177,9 +203,22 @@ void disableNetherNetHooks() {
     announcement.reset();
 }
 
+void refreshWorldAnnouncement() {
+    auto id = getHostingNetworkId();
+    if (!id) return;
+    if (auto level = ll::service::getLevel()) {
+        sampleWorld(*id, *level, ll::service::getServerNetworkHandler().as_ptr());
+    }
+}
+
 std::optional<WorldAnnouncement> getWorldAnnouncement(uint64_t hostId) {
     std::lock_guard lock(announcementMutex);
-    return announcementId == hostId ? announcement : std::nullopt;
+    return gHostingId == hostId ? announcement : std::nullopt;
+}
+
+int getHostingPlayerLimit(uint64_t hostId) {
+    std::lock_guard lock(announcementMutex);
+    return gHostingId == hostId ? hostingPlayerLimit : 0;
 }
 
 std::optional<uint64_t> getHostingNetworkId() {

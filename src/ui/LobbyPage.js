@@ -1,21 +1,34 @@
 // 此组件嵌入当前客户端的设置页模块，共用原生按钮、输入框和焦点系统。
 const bedlinkPage = (() => {
     const { path, labels } = __BEDLINK_OPTIONS__;
+    const originalConsoleError = console.error;
+    console.error = (...args) => {
+        const message = args.map(value => value && value.stack ? value.stack : String(value)).join("\n");
+        if (/dpe|Settings|bedlink/i.test(message)) {
+            try {
+                const xhr = new XMLHttpRequest();
+                const detail = encodeURIComponent(message).replace(/\./g, "%2E").slice(0, 1800);
+                xhr.open("GET", path + "diag-" + detail + ".json", true);
+                xhr.send();
+            } catch (_) { }
+        }
+        originalConsoleError.apply(console, args);
+    };
     function roster(h, room) {
         if (!Array.isArray(room.playerNames) || !room.playerNames.length) return null;
         return h("div", { style: { wordBreak: "break-all" } }, labels.player_names + "  " + room.playerNames.join(", "));
     }
     let serial = 0;
     function encodeAction(action) {
-        const bytes = new TextEncoder().encode(JSON.stringify(action));
-        let binary = "";
-        for (const byte of bytes) binary += String.fromCharCode(byte);
-        return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        return encodeURIComponent(JSON.stringify(action)).replace(
+            /%([0-9a-f]{2})|([a-z0-9_.!~*'()-])/gi,
+            (_, byte, character) => byte || character.charCodeAt(0).toString(16)
+        );
     }
     function request(action, ticket = "") {
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
-            const file = action ? "act-b64-" + encodeAction(action) : "state-" + ticket;
+            const file = action ? "act-" + encodeAction(action) : "state-" + ticket;
             xhr.open("GET", path + file + "." + Date.now() + "-" + (++serial) + ".json", true);
             xhr.timeout = 5000;
             xhr.onload = () => {
@@ -189,27 +202,32 @@ const bedlinkPage = (() => {
 
         t.useEffect(() => {
             mounted.current = true;
+            let cancelled = false;
             let timer;
             async function update() {
-                let status = "offline";
+                let interval = 2000;
                 try {
                     const next = await request(null, pending.current);
-                    if (!mounted.current) return;
-                    status = next.status;
+                    if (cancelled) return;
                     setState(next);
+                    interval = next.pending ? 200 : next.status === "online" ? 1000 : 2000;
                     if (pending.current && next.result && next.result.id === pending.current) {
                         pending.current = "";
                         setBusy(false);
                         setNotice(next.result.message);
                     }
                 } catch (error) {
-                    if (mounted.current) setNotice(String(error));
+                    if (!cancelled) setNotice(String(error));
                 }
-                if (mounted.current) timer = setTimeout(update, pending.current ? 200 : status === "online" ? 1000 : 2000);
+                if (!cancelled) timer = setTimeout(update, pending.current ? 200 : interval);
             }
             update();
-            return () => { mounted.current = false; clearTimeout(timer); };
-        }, []);
+            return () => {
+                cancelled = true;
+                mounted.current = false;
+                clearTimeout(timer);
+            };
+        }, [busy]);
 
         async function act(kind, room = "") {
             if (pending.current) return;
@@ -230,7 +248,9 @@ const bedlinkPage = (() => {
         const activeRoom = !!(state && state.host && state.room);
         const room = activeRoom && state.rooms.find(entry => entry.roomId === state.room);
         const canCreate = !!(state && state.status === "online" && state.hosting && !state.room && !state.pending);
-        const status = state && !state.hosting ? labels.need_host
+        const status = busy || (state && state.pending) ? labels.creating_room
+            : state && state.error ? state.error
+            : state && !state.hosting ? labels.need_host
             : state ? state.retryMessage || labels[state.status] : labels.loading;
         const gap = () => h("div", { style: { height: "16px" } });
         const button = (text, onClick, disabled, primary = false) =>
@@ -255,7 +275,7 @@ const bedlinkPage = (() => {
                     h(Og, { label: labels.room_name, value: name, maxLength: 48, onChange: setName }), gap(),
                     h("div", null, status), gap(),
                     button(labels.create, () => act("create", name.trim()), busy || !canCreate || !name.trim(), true)),
-            notice ? h("div", null, notice) : null, gap(),
+            notice ? h("div", null, notice) : state && state.error ? h("div", null, state.error) : null, gap(),
             h("div", { style: { width: "8rem", maxWidth: "100%" } }, button(labels.back, close, busy)));
     }
 

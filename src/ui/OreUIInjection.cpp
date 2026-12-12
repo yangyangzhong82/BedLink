@@ -20,6 +20,10 @@ constexpr std::string_view settingsNavPattern =
     R"(([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*)\.Column,\{wideSize:4,narrowSize:3\},\1\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*),\{selectedTab:([A-Za-z_$][A-Za-z0-9_$]*),tabs:([A-Za-z_$][A-Za-z0-9_$]*)\}\)\))";
 constexpr std::string_view settingsLoadingPattern =
     R"(([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*),\{when:([A-Za-z_$][A-Za-z0-9_$]*)\},\1\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*)\.Component,\{title:([A-Za-z_$][A-Za-z0-9_$]*)\}\)\))";
+constexpr std::string_view settingsListItemPattern =
+    R"(([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*)\.ListItem,\{value:[A-Za-z_$][A-Za-z0-9_$]*,selected:[A-Za-z_$][A-Za-z0-9_$]*,onSelect:[A-Za-z_$][A-Za-z0-9_$]*,narrationText:[A-Za-z_$][A-Za-z0-9_$]*,inputLegend:)";
+constexpr std::string_view settingsItemMainPattern =
+    R"(([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*)\.ItemMain,null,([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*),\{)";
 
 struct Match {
     size_t                 pos = std::string::npos;
@@ -47,6 +51,11 @@ std::optional<size_t> findUniqueLiteral(std::string const& text, std::string_vie
     auto pos = text.find(literal, offset);
     if (pos == std::string::npos || text.find(literal, pos + literal.size()) != std::string::npos) return std::nullopt;
     return pos;
+}
+
+std::optional<size_t> findLiteral(std::string const& text, std::string_view literal, size_t offset = 0) {
+    auto pos = text.find(literal, offset);
+    return pos == std::string::npos ? std::nullopt : std::optional<size_t>(pos);
 }
 
 std::optional<Match> findLastFunctionBefore(std::string const& text, size_t offset) {
@@ -94,6 +103,16 @@ bool insertLobbyPage(std::string& js, std::string const& pageScript) {
         && js.find("bedlinkPage.title,narrationSuffix:bedlinkPage.title") != std::string::npos;
 }
 
+std::string settingsRowState(std::string const& react, std::string const& item, std::string const& selectedTab) {
+    // 原版 ListItem 用 Facet 订阅 value、selected 和 narrationText。
+    return "const bedlink=" + react + ".useContext(bedlinkSettingsContext),"
+        "bedlinkValue=Q('bedlink-create-room'),bedlinkLabel=Q(bedlink?bedlink.label:''),"
+        "bedlinkMultiplayer=k(item=>{const value=typeof item.value==='string'?item.value.toLowerCase().replace(/-jsonui$/,''):'';"
+        "return value==='multiplayer_game'||value==='multiplayer'||value==='menu.multiplayer'||"
+        "value==='options.group.multiplayer'},[],[" + item + "]),"
+        "bedlinkActive=k(tab=>tab==='bedlink-create-room',[],[" + selectedTab + "]);";
+}
+
 bool insertLegacySettingsPage(std::string& js, std::string const& pageScript, bool injectScript) {
     constexpr std::string_view settingsComponent = "function _ge(){";
     constexpr std::string_view settingsNav =
@@ -108,25 +127,28 @@ bool insertLegacySettingsPage(std::string& js, std::string const& pageScript, bo
 
     auto item = findUniqueLiteral(js, settingsItem);
     if (!item) return false;
-    auto select  = findUniqueLiteral(js, settingsSelect, *item);
-    auto loading = findUniqueLiteral(js, settingsLoading, *item);
+    auto select  = findLiteral(js, settingsSelect, *item);
+    auto loading = findLiteral(js, settingsLoading, *item);
     auto start   = findUniqueLiteral(js, settingsComponent);
-    auto render  = start ? findUniqueLiteral(js, "return t.createElement(aQ,", *start) : std::nullopt;
-    auto nav     = render ? findUniqueLiteral(js, settingsNav, *render) : std::nullopt;
-    auto body    = nav ? findUniqueLiteral(js, settingsContent, *nav) : std::nullopt;
+    auto render  = start ? findLiteral(js, "return t.createElement(aQ,", *start) : std::nullopt;
+    auto nav     = render ? findLiteral(js, settingsNav, *render) : std::nullopt;
+    auto body    = nav ? findLiteral(js, settingsContent, *nav) : std::nullopt;
     if (!select || !loading || !start || !render || !nav || !body
         || !(*item < *select && *select < *loading && *loading < *start && *start < *render && *render < *nav
              && *nav < *body))
         return false;
 
     js.replace(*body, settingsContent.size(),
-        "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},bedlinkOpen?"
+        "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},"
+        "t.createElement(Bge,{contentContainerRef:r},bedlinkOpen?"
         "t.createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),react:t}):"
-        "t.createElement(Bge,{contentContainerRef:r},t.createElement(Sge,{selectedTab:n,tabs:a})))");
+        "t.createElement(Sge,{selectedTab:n,tabs:a})))");
     js.replace(*nav, settingsNav.size(),
         "t.createElement(AR.Column,{wideSize:4,narrowSize:3},t.createElement(bedlinkSettingsContext.Provider,"
         "{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
-        "t.createElement(mpe,{selectedTab:n,tabs:a})))");
+        "t.createElement(mpe,{selectedTab:bedlinkNavTab,tabs:a})))");
+    js.insert(*render,
+        "const bedlinkNavTab=k((tab,open)=>open?'bedlink-create-room':tab,[],[n,Q(bedlinkOpen)]);");
     js.insert(*start + settingsComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
     js.insert(*loading,
         "bedlink&&t.createElement(re,{when:bedlinkMultiplayer},t.createElement(XJ.ListItem,"
@@ -136,11 +158,7 @@ bool insertLegacySettingsPage(std::string& js, std::string const& pageScript, bo
         "t.createElement(XJ.ItemMain,null,t.createElement(Qd,{type:'body',overflowEllipsis:true},bedlink.label)))),");
     js.replace(*select, settingsSelect.size(),
         "onSelect:value=>{if(bedlink)bedlink.show(false);m(value)},narrationText:u");
-    js.insert(*item + settingsItem.size(),
-        "const bedlink=t.useContext(bedlinkSettingsContext),"
-        "bedlinkValue=Q('bedlink-create-room'),bedlinkLabel=Q(bedlink?bedlink.label:''),"
-        "bedlinkMultiplayer=k(item=>item.value.toLowerCase().replace(/-jsonui$/,'')==='multiplayer',[],[e]),"
-        "bedlinkActive=k(tab=>tab==='bedlink-create-room',[],[n]);");
+    js.insert(*item + settingsItem.size(), settingsRowState("t", "e", "n"));
     js.insert(*item, "const bedlinkSettingsContext=t.createContext(null);");
     if (injectScript) {
         auto currentStart = findUniqueLiteral(js, settingsComponent);
@@ -158,16 +176,20 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
     auto item = findUniqueRegex(js, settingsItemPattern);
     auto nav  = findUniqueRegex(js, settingsNavPattern);
     auto loading = item ? findRegex(js, settingsLoadingPattern, item->pos) : std::nullopt;
+    auto listItem = item ? findRegex(js, settingsListItemPattern, item->pos) : std::nullopt;
+    auto itemMain = item ? findRegex(js, settingsItemMainPattern, item->pos) : std::nullopt;
     auto select  = item ? findRegex(js, R"(onSelect:([A-Za-z_$][A-Za-z0-9_$]*),narrationText:([A-Za-z_$][A-Za-z0-9_$]*))", item->pos)
                         : std::nullopt;
-    if (!body || !item || !nav || !loading || !select || item->pos > select->pos || select->pos > loading->pos
-        || loading->pos > nav->pos || nav->pos > body->pos)
+    if (!body || !item || !nav || !loading || !listItem || !itemMain || !select
+        || listItem->pos > select->pos || select->pos > itemMain->pos || itemMain->pos > loading->pos
+        || loading->pos > nav->pos || nav->pos > body->pos || listItem->groups[1] != itemMain->groups[1]
+        || itemMain->groups[0] != itemMain->groups[2])
         return false;
 
     auto start = findLastFunctionBefore(js, body->pos);
     if (!start || start->pos <= item->pos) return false;
     auto render = findRegex(js, R"(return ([A-Za-z_$][A-Za-z0-9_$]*)\.createElement\(([A-Za-z_$][A-Za-z0-9_$]*),)", start->pos);
-    if (!render || render->pos > nav->pos) return false;
+    if (!render || render->pos < loading->pos || render->pos > nav->pos) return false;
     auto startMarker = js.substr(start->pos, start->length);
 
     auto const& react = render->groups[0];
@@ -177,7 +199,6 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
     auto const& tabs = nav->groups[4];
     auto const& selectHandler = select->groups[0];
     auto const& selectNarration = select->groups[1];
-    auto const& loadingWrapper = loading->groups[1];
     auto const& itemReact = loading->groups[0];
     auto const& bodyContainer = body->groups[3];
     auto const& innerRef = body->groups[2];
@@ -185,30 +206,34 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
     auto const& contentTabs = body->groups[5];
     auto const& contentSelected = body->groups[6];
     auto const& contentTabList = body->groups[7];
-
     auto context = itemReact + ".createContext(null)";
     auto bodyReplacement = react + ".createElement(" + layout + ".Column,{wideSize:8,narrowSize:5,innerRef:" + innerRef
+        + "}," + react + ".createElement(" + bodyContainer + ",{contentContainerRef:" + contentContainer
         + "},bedlinkOpen?" + react + ".createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),react:"
-        + react + "}):" + react + ".createElement(" + bodyContainer + ",{contentContainerRef:" + contentContainer
-        + "}," + react + ".createElement(" + contentTabs + ",{selectedTab:" + contentSelected + ",tabs:"
+        + react + "}):" + react + ".createElement(" + contentTabs + ",{selectedTab:" + contentSelected + ",tabs:"
         + contentTabList + "})))";
     auto navReplacement = react + ".createElement(" + layout + ".Column,{wideSize:4,narrowSize:3}," + react
         + ".createElement(bedlinkSettingsContext.Provider,{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
-        + react + ".createElement(" + tabComponent + ",{selectedTab:" + selectedTab + ",tabs:" + tabs + "})))";
-    auto itemCode = "const bedlink=" + itemReact + ".useContext(bedlinkSettingsContext),bedlinkValue='bedlink-create-room',"
-        "bedlinkLabel=bedlink?bedlink.label:'',bedlinkMultiplayer=item=>item.value.toLowerCase().replace(/-jsonui$/,'')==='multiplayer',"
-        "bedlinkActive=tab=>tab==='bedlink-create-room';";
-    auto loadingCode = "bedlink&&" + itemReact + ".createElement(" + loadingWrapper + ",{when:bedlinkMultiplayer},"
-        + itemReact + ".createElement('button',{value:bedlinkValue,selected:bedlinkActive,onSelect:()=>bedlink.show(true),"
-        "onClick:()=>bedlink.show(true),'aria-label':bedlinkLabel},bedlink.label)),";
+        + react + ".createElement(" + tabComponent + ",{selectedTab:bedlinkNavTab,tabs:" + tabs + "})))";
+    auto const& list = listItem->groups[1];
+    auto const& text = itemMain->groups[3];
+    auto loadingCode = "bedlink&&" + itemReact + ".createElement(" + loading->groups[1]
+        + ",{when:bedlinkMultiplayer}," + itemReact + ".createElement(" + list
+        + ".ListItem,{value:bedlinkValue,selected:bedlinkActive,onSelect:()=>bedlink.show(true),"
+        "narrationText:bedlinkLabel,inputLegend:bedlink.label,gamepadAlias:'settings-side-menu-item-bedlink-create-room'},"
+        + itemReact + ".createElement(" + list + ".ItemCell,null),"
+        + itemReact + ".createElement(" + list + ".ItemMain,null," + itemReact + ".createElement(" + text
+        + ",{type:'body',overflowEllipsis:true},bedlink.label)))),";
 
     js.replace(body->pos, body->length, bodyReplacement);
     js.replace(nav->pos, nav->length, navReplacement);
+    js.insert(render->pos,
+        "const bedlinkNavTab=k((tab,open)=>open?'bedlink-create-room':tab,[],[" + selectedTab + ",Q(bedlinkOpen)]);");
     js.insert(start->pos + start->length, "const [bedlinkOpen,bedlinkShow]=" + react + ".useState(false);");
     js.insert(loading->pos, loadingCode);
     js.replace(select->pos, select->length,
         "onSelect:value=>{if(bedlink)bedlink.show(false);" + selectHandler + "(value)},narrationText:" + selectNarration);
-    js.insert(item->pos + item->length, itemCode);
+    js.insert(item->pos + item->length, settingsRowState(itemReact, item->groups[1], item->groups[2]));
     js.insert(item->pos, "const bedlinkSettingsContext=" + context + ";");
     if (injectScript) {
         auto currentStart = findUniqueLiteral(js, startMarker);
@@ -216,7 +241,7 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
         js.insert(*currentStart, pageScript + "\n");
     }
     return js.find("bedlinkPage.SettingsCreatePanel") != std::string::npos
-        && js.find("selectedTab:" + selectedTab) != std::string::npos;
+        && js.find("bedlinkPage.labels.create_room") != std::string::npos;
 }
 } // namespace
 

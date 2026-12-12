@@ -1,6 +1,8 @@
 #include "signaling/LobbyClient.h"
 
 #include "Config/ConfigManager.h"
+#include "ui/LobbyCommandForm.h"
+#include "ui/LobbyPage.h"
 #include "ui/LobbySettings.h"
 #include "mod/Entry.h"
 #include "mod/Global.h"
@@ -22,8 +24,12 @@
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/network/GameConnectionInfo.h"
+#include "mc/world/actor/player/PlayerListEntry.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/storage/LevelData.h"
 #include <algorithm>
 #include <atomic>
+#include <magic_enum/magic_enum.hpp>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -48,6 +54,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 std::atomic_bool guestExited{false};
+std::atomic<ClientInstance*> guestClient{nullptr};
 
 std::string lobbyPlayerName() {
     if (config.displayName.size() <= 256 && config.displayName.find_first_not_of(" \t\r\n") != std::string::npos) {
@@ -109,6 +116,7 @@ struct Lobby {
     static inline std::random_device               random;
 
     void clearRoom() {
+        guestClient = nullptr;
         worldJoin.reset();
         if (joinCancelled) {
             *joinCancelled = true;
@@ -418,7 +426,6 @@ std::shared_ptr<Lobby> lobby;
 Clock::time_point      nextTick{};
 ll::event::ListenerPtr commandListener;
 ll::event::ListenerPtr cancelJoinListener, exitLevelListener;
-bool                   commandsRegistered = false;
 
 void tickLobby(ClientInstance& client) {
     auto now = Clock::now();
@@ -436,6 +443,7 @@ void tickLobby(ClientInstance& client) {
                 *join->cancelled = true;
                 return;
             }
+            guestClient = &client;
             lock.unlock();
             logger.info(tr("lobby.join_world", join->worldName, join->hostId));
             join->start(client);
@@ -462,11 +470,38 @@ LL_TYPE_INSTANCE_HOOK(
     bool allowGameUpdate
 ) {
     bool updated = origin(isInitFinished, allowGameUpdate);
-    if (this->isPrimaryClient()) tickLobby(*this);
+    if (this->isPrimaryClient()) {
+        ui::updateLobbyPage();
+        tickLobby(*this);
+    }
     return updated;
 }
 
 using LobbyUpdateHookRegistrar = ll::memory::HookRegistrar<LobbyUpdateHook>;
+
+std::optional<network::WorldAnnouncement> worldForRoomCreation(uint64_t hostId) {
+    if (auto world = network::getWorldAnnouncement(hostId)) return world;
+
+    // 设置页可以暂停世界更新，此时从房主客户端读取创建请求所需的信息。
+    auto client = ll::service::getClientInstance();
+    auto* local = client ? client->getLocalPlayer() : nullptr;
+    if (!local) return std::nullopt;
+    auto& level = local->getLevel();
+    network::WorldAnnouncement world{};
+    world.name = level.getLevelData().mLevelName.get();
+    if (world.name.empty()) world.name = tr("lobby.local_world");
+    world.mode = magic_enum::enum_name(level.getDefaultGameType());
+    auto const& players = level.getPlayerList();
+    world.players = std::max(1, static_cast<int>(players.size()));
+    for (auto const& [uuid, player] : players) {
+        if (!player.mName.get().empty()) world.playerNames.push_back(player.mName.get());
+    }
+    if (players.empty() && !local->mName.get().empty()) world.playerNames.push_back(local->mName.get());
+    std::ranges::sort(world.playerNames);
+    world.capacity = network::getHostingPlayerLimit(hostId);
+    if (world.capacity <= 0) return std::nullopt;
+    return world;
+}
 
 std::string_view requestRoom(std::string_view command, std::string const& arg) {
     std::lock_guard lock(mutex);
@@ -487,7 +522,7 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) {
         return "lobby.need_transport";
     }
     if (command == "create") {
-        auto world = network::getWorldAnnouncement(s.localId);
+        auto world = worldForRoomCreation(s.localId);
         if (!world) return "lobby.need_announcement";
         s.send(
             "room.create",
@@ -548,13 +583,12 @@ void registerCommands() {
         "bedlink",
         std::string(tr("lobby.command"))
     );
+    cmd.overload().execute([](CommandOrigin const&, CommandOutput& out) {
+        if (!ui::openLobbyCommandForm()) out.error(tr("form.local_world"));
+    });
     cmd.overload().text("settings").execute([] { ui::openLobbySettings(); });
     cmd.overload().text("connect").execute([](CommandOrigin const&, CommandOutput& out) {
-        std::lock_guard lock(mutex);
-        if (!lobby) {
-            lobby = std::make_shared<Lobby>();
-        }
-        out.success(tr(lobby->ready ? "lobby.online" : "lobby.connecting"));
+        out.success(tr(connectLobby() ? "lobby.online" : "lobby.connecting"));
     });
     cmd.overload().text("list").execute([](CommandOrigin const&, CommandOutput& out) { roomCommand(out, "list"); });
     cmd.overload().text("leave").execute([](CommandOrigin const&, CommandOutput& out) { roomCommand(out, "leave"); });
@@ -567,10 +601,18 @@ void registerCommands() {
 }
 } // namespace
 
+bool connectLobby() {
+    std::lock_guard lock(mutex);
+    if (!lobby) lobby = std::make_shared<Lobby>();
+    return lobby->ready;
+}
+
 nlohmann::json lobbyPageState() {
     std::lock_guard lock(mutex);
     auto rooms = Json::array();
     if (lobby) for (auto const& [_, room] : lobby->rooms) rooms.push_back(room);
+    auto hosting = network::getHostingNetworkId();
+    bool hasAnnouncement = lobby && hosting == lobby->localId && network::getWorldAnnouncement(*hosting).has_value();
     std::string status = lobby ? (lobby->ready ? "online" : "connecting") : "offline";
     std::string retryMessage;
     if (lobby && !lobby->socket && !lobby->serverError.empty()) {
@@ -581,7 +623,8 @@ nlohmann::json lobbyPageState() {
         }
     }
     return {{"rooms", std::move(rooms)}, {"room", lobby ? lobby->room : ""}, {"pending", lobby && !lobby->pending.empty()},
-            {"host", lobby && lobby->host}, {"hosting", network::getHostingNetworkId().has_value()},
+            {"host", lobby && lobby->host}, {"hosting", hosting.has_value()},
+            {"announcement", hasAnnouncement},
             {"error", lobby ? lobby->serverError : ""}, {"status", status}, {"retryMessage", retryMessage},
             {"address", config.signalingUrl}, {"autoConnect", config.autoConnect},
             {"lobbyRttMs", lobby ? lobby->lobbyRttMs : Json(nullptr)}};
@@ -626,14 +669,18 @@ bool applyLobbySettings(std::string const& url, bool autoConnect) {
 void enableLobby() {
     LobbyUpdateHookRegistrar::hook();
     auto& bus = ll::event::EventBus::getInstance();
-    auto guestEnded = [](auto& event) { if (event.self().isPrimaryClient()) guestExited = true; };
+    auto guestEnded = [](auto& event) {
+        // 退出时实例可能正在析构，只比对发起入房的客户端地址。
+        if (auto* joiningClient = guestClient.load(); joiningClient && joiningClient == &event.self()) {
+            guestExited = true;
+        }
+    };
     cancelJoinListener = bus.emplaceListener<ll::event::ClientCancelJoinLevelEvent>(guestEnded);
     exitLevelListener = bus.emplaceListener<ll::event::ClientExitLevelEvent>(guestEnded);
     commandListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCommandRegisterEvent>(
-        [](ll::event::ClientCommandRegisterEvent&) {
-            if (commandsRegistered) return;
+        [](ll::event::ClientCommandRegisterEvent& event) {
+            if (event.commandRegistry().findCommand("bedlink")) return;
             registerCommands();
-            commandsRegistered = true;
             logger.info(tr("lobby.commands_registered"));
         }
     );
@@ -657,7 +704,6 @@ void disableLobby() {
         ll::event::EventBus::getInstance().removeListener(commandListener);
         commandListener.reset();
     }
-    commandsRegistered = false;
     std::lock_guard lock(mutex);
     if (!lobby) return;
     lobby->disconnect();

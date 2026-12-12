@@ -1,7 +1,6 @@
 #include "ui/LobbyPage.h"
 
 #include "ll/api/memory/Hook.h"
-#include "ll/api/thread/ClientThreadExecutor.h"
 #include "mc/client/gui/oreui/resources/ResourceRequest.h"
 #include "mc/client/gui/oreui/resources/ResourceResponse.h"
 #include "mc/client/gui/oreui/resources/handlers/HybridResourceHandler.h"
@@ -28,14 +27,14 @@ using Status   = Gameface::ResourceHandlerStatus;
 using Response = cohtml::IAsyncResourceResponse;
 constexpr std::string_view legacyMenuBundle = "index-018f0e6740b840233f22.js";
 
-bool looksLikeMenuBundle(std::string const& js) {
-    return js.find("createElement") != std::string::npos && js.find("multiplayer") != std::string::npos
-        && (js.find("world") != std::string::npos || js.find("World") != std::string::npos);
+bool isMenuBundle(std::string_view url) {
+    return url.find("/hbui/index-") != std::string_view::npos;
 }
 
 struct Page {
     std::string      path, script;
     std::mutex       mutex;
+    std::deque<Json> actions;
     std::deque<Json> results;
     bool             enabled = true;
 };
@@ -65,6 +64,7 @@ std::string loadScript(std::string const& path) {
           "offline",
           "connecting",
           "create_room",
+          "creating_room",
           "room_name",
           "create",
           "room_active",
@@ -179,9 +179,13 @@ Json pageRequest(std::shared_ptr<Page> const& p, std::string_view filename) {
     // 文件名尾部为本次请求的时间和序号，避免 Gameface 复用旧的房间快照。
     auto dot   = filename.find('.');
     auto route = filename.substr(0, dot);
+    if (route.starts_with("diag-")) {
+        logger.error("OreUI settings console error: {}", route.substr(5));
+        return {{"ok", true}};
+    }
     if (route.starts_with("state-")) {
-        auto            state = signaling::lobbyPageState();
         std::lock_guard lock(p->mutex);
+        auto            state = signaling::lobbyPageState();
         for (auto const& result : p->results) {
             if (result.at("id").get_ref<std::string const&>() == route.substr(6)) {
                 state["result"] = result;
@@ -197,36 +201,11 @@ Json pageRequest(std::shared_ptr<Page> const& p, std::string_view filename) {
             {"failure", tr("page.unavailable")}
         };
     }
-    ll::thread::ClientThreadExecutor::getDefault().execute([p, args = std::move(args)] {
+    {
         std::lock_guard lock(p->mutex);
-        if (!p->enabled) return;
-        std::string message;
-        bool        saved = false;
-        try {
-            auto kind = args.at("kind").get<std::string>();
-            if (kind == "save") {
-                auto url = args.at("address").get<std::string>();
-                if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url))))
-                    message = tr("settings.invalid");
-                else if (!(saved = signaling::applyLobbySettings(url, args.at("automatic").get<bool>()))) {
-                    message = tr("settings.save_failed");
-                } else message = tr("page.saved");
-            } else {
-                message = signaling::lobbyPageAction(kind, args.value("room", std::string{}));
-            }
-        } catch (std::exception const& e) {
-            logger.warn(tr("lobby.error", e.what()));
-            message = tr("page.unavailable");
-        } catch (winrt::hresult_error const&) {
-            message = tr("settings.invalid");
-        }
-        if (p->results.size() >= 32) p->results.pop_front();
-        p->results.push_back({
-            {"id",      args.at("id")},
-            {"message", message      },
-            {"saved",   saved        }
-        });
-    });
+        if (!p->enabled) return {{"failure", tr("page.unavailable")}};
+        p->actions.push_back(std::move(args));
+    }
     return Json::object();
 }
 
@@ -255,18 +234,18 @@ LL_TYPE_INSTANCE_HOOK(
         auto injection = oreui::injectPages(std::move(capture.bytes), p->script);
         capture.bytes = std::move(injection.source);
         if (injection.worlds || injection.settings) {
-            if (injection.worlds) logger.info(tr("page.world_injected"));
-            if (injection.settings) logger.info(tr("page.settings_injected"));
+            if (injection.worlds) logger.info("{} [{}]", tr("page.world_injected"), std::string(url));
+            if (injection.settings) logger.info("{} [{}]", tr("page.settings_injected"), std::string(url));
         }
-        if (looksLikeMenuBundle(capture.bytes) || legacyBundle) {
-            if (!injection.worlds) logger.warn(tr("page.unsupported"));
-            if (!injection.settings) logger.warn(tr("page.settings_unsupported"));
+        if (isMenuBundle(url) || legacyBundle) {
+            if (!injection.worlds) logger.warn("{} [{}]", tr("page.unsupported"), std::string(url));
+            if (!injection.settings) logger.warn("{} [{}]", tr("page.settings_unsupported"), std::string(url));
         }
         return writeBytes(native, capture.bytes) ? Status::Success : Status::Failure;
     }
-    auto pos = url.find(p->path);
-    if (pos == std::string_view::npos || !url.ends_with(".json")) return origin(request, response);
-    auto result = pageRequest(p, url.substr(pos + p->path.size()));
+    auto pos = resourceUrl.find(p->path);
+    if (pos == std::string_view::npos || !resourceUrl.ends_with(".json")) return origin(request, response);
+    auto result = pageRequest(p, resourceUrl.substr(pos + p->path.size()));
     native.SetHeader("Content-Type", "application/json; charset=utf-8");
     native.SetHeader("Cache-Control", "no-store");
     return writeBytes(native, result.dump(-1, ' ', true, Json::error_handler_t::replace)) ? Status::Success
@@ -285,6 +264,43 @@ void enableLobbyPage() {
     }
     page.store(std::move(p));
     LobbyResourceHook::hook();
+}
+
+// 设置打开时世界可能暂停，OreUI 操作由客户端帧更新执行。
+void updateLobbyPage() {
+    auto p = page.load();
+    if (!p) return;
+    std::lock_guard lock(p->mutex);
+    if (!p->enabled || p->actions.empty()) return;
+    auto args = std::move(p->actions.front());
+    p->actions.pop_front();
+
+    std::string message;
+    bool        saved = false;
+    try {
+        auto kind = args.at("kind").get<std::string>();
+        if (kind == "save") {
+            auto url = args.at("address").get<std::string>();
+            if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url))))
+                message = tr("settings.invalid");
+            else if (!(saved = signaling::applyLobbySettings(url, args.at("automatic").get<bool>()))) {
+                message = tr("settings.save_failed");
+            } else message = tr("page.saved");
+        } else {
+            message = signaling::lobbyPageAction(kind, args.value("room", std::string{}));
+        }
+    } catch (std::exception const& e) {
+        logger.warn(tr("lobby.error", e.what()));
+        message = tr("page.unavailable");
+    } catch (winrt::hresult_error const&) {
+        message = tr("settings.invalid");
+    }
+    if (p->results.size() >= 32) p->results.pop_front();
+    p->results.push_back({
+        {"id",      std::move(args.at("id"))},
+        {"message", std::move(message)      },
+        {"saved",   saved                   }
+    });
 }
 
 void disableLobbyPage() {

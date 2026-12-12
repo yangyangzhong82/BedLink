@@ -6,6 +6,7 @@
 namespace bedlink::signaling {
 void enableLobby();
 void disableLobby();
+bool connectLobby();
 bool applyLobbySettings(std::string const& url, bool autoConnect);
 bool validLobbyAddress(std::wstring const& address);
 nlohmann::json lobbyPageState();
