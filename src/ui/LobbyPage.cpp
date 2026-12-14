@@ -6,6 +6,7 @@
 #include "mc/client/gui/oreui/resources/handlers/HybridResourceHandler.h"
 #include "mc/external/gameface/cohtml/IAsyncResourceResponse.h"
 #include "mod/Global.h"
+#include "mod/JoinDiagnostics.h"
 #include "signaling/LobbyClient.h"
 #include "ui/OreUIInjection.h"
 #include "ui/LobbySettingsResource.h"
@@ -223,6 +224,10 @@ Json pageRequest(std::shared_ptr<Page> const& p, std::string_view filename) {
     {
         std::lock_guard lock(p->mutex);
         if (!p->enabled) return {{"failure", tr("page.unavailable")}};
+        if (args.at("kind") == "join_panel_close") {
+            diag::write("join_panel_close_requested");
+            return Json::object();
+        }
         p->actions.push_back(std::move(args));
     }
     return Json::object();

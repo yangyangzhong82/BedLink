@@ -1,5 +1,37 @@
 # 大厅与 coturn 部署
 
+## Windows / NAT VPS 内置 TURN <a id="embedded-turn"></a>
+
+`bedlink-server.exe` 已包含 TURN。未配置 `embeddedTurn` 时维持原行为，不会增加监听端口。内置和外部 TURN 二选一。
+
+1. 在 VPS 面板确认有一个 UDP 监听端口和一组 UDP 中继端口。公网与内网端口号须相同，所有端口须共用同一公网 IPv4。端口可以不连续；Windows 防火墙也要允许这些端口。若大厅只用 TCP，可复用相同端口号的空闲 UDP 映射作为 TURN 监听端口，保持 `tcp: false`。不要使用 BDS、远程桌面等已占用的 UDP 端口。
+2. 停止旧大厅，将新版 `bedlink-server.exe` 和本目录的 `start-embedded-turn.ps1` 放到原 `bedlink-server.json` 同目录。进入该目录，在 PowerShell 中运行下方命令。所有示例域名、端口都要换成自己的映射；脚本不会替你设置 NAT 或防火墙。
+
+```powershell
+.\start-embedded-turn.ps1 -PublicHost turn.example.org -ListenPort 32026 -RelayPorts 32027,32028
+```
+
+脚本复制原有 JSON 配置并加入下方顶层字段，生成 `bedlink-server.nat.json`；不覆盖已有文件。后续直接运行 `.\start-embedded-turn.ps1` 或 `.\bedlink-server.exe -config .\bedlink-server.nat.json`。若原服务用了 `-listen` 临时指定大厅地址，请将同一地址写入新配置的 `listen`。修改配置后重启。如果不用脚本，直接在原配置中添加以下字段并照常启动：
+
+```json
+"embeddedTurn": {
+    "enabled": true,
+    "publicHost": "turn.example.org",
+    "listenPort": 32026,
+    "relayPorts": [32027, 32028],
+    "tcp": false,
+    "maxBandwidthMbps": 25,
+    "maxSessionBandwidthMbps": 5
+}
+```
+
+- `publicHost` 填公网 IPv4 或仅解析到一个公网 IPv4 的域名，不加协议或端口。服务启动时解析，IP 变更后需重启。首次启动在配置文件旁生成 `<配置文件名>.turn.key`，限制目录访问权限，勿上传、分发或放进公开目录。保留 `turn.urls: []`、`turn.staticAuthSecret: ""`，凭据有效期沿用 `turn.ttlSec`（默认 600 秒，长局按需增大）。公网大厅建议使用 WSS。
+- 一次分配占一个 UDP 中继端口，按需绑定、释放后复用。建议至少两个中继端口供房主和客机各申请一次；多网卡、同时进房、重连可能需要更多，端口数不等于玩家数。可选 `-tcp` 额外开启同号 TCP 入口，仍需 UDP 中继端口，且可能增加分配数。两端都在本机中继时通过本地回环转发。
+- 默认按中继套接字收发的有效载荷合计限速，总计 25 Mbps、每会话 5 Mbps，超限丢包；不包括协议开销，双中继数据在两端分别计量。启动日志 `embedded TURN listening` 只代表入口已监听；`TURN relay allocated` 表示分配成功，释放时输出流量与限速丢包数。出现「无可用中继端口」时检查占用或增加映射。
+- 重启后让房主重新发布房间，在异地运行 `.\check-room.exe -relay -join` 并选择相同大厅和房间。看到 `typ=relay` 只代表拿到候选；数据通道建立后收到 `NetworkSettings` 才说明传输已打通。若回退到旧配置，先停掉新进程再用原配置启动。
+
+## Linux / 外部 coturn
+
 本目录提供面向 Linux 服务器的 Docker Compose 模板（使用 `host` 网络模式）。
 
 ## 快速部署

@@ -11,12 +11,13 @@ import (
 )
 
 type config struct {
-	Listen         string      `json:"listen"`
-	StunServers    []string    `json:"stunServers"`
-	AllowedOrigins []string    `json:"allowedOrigins"`
-	LogLevel       string      `json:"logLevel"`
-	EnableMetrics  bool        `json:"enableMetrics"`
-	TURN           turn.Config `json:"turn"`
+	Listen         string               `json:"listen"`
+	StunServers    []string             `json:"stunServers"`
+	AllowedOrigins []string             `json:"allowedOrigins"`
+	LogLevel       string               `json:"logLevel"`
+	EnableMetrics  bool                 `json:"enableMetrics"`
+	TURN           turn.Config          `json:"turn"`
+	EmbeddedTURN   *turn.EmbeddedConfig `json:"embeddedTurn,omitempty"`
 }
 
 func loadConfig(path string) (config, error) {

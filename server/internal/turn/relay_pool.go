@@ -1,0 +1,202 @@
+package turn
+
+import (
+	"errors"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	pion "github.com/pion/turn/v5"
+	"golang.org/x/time/rate"
+)
+
+// IsGlobalUnicast 还包括私网、共享地址、文档和基准测试网段。
+var reservedIPv4 = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+func publicIPv4(ip netip.Addr) bool {
+	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, prefix := range reservedIPv4 {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func allowPeer(_ net.Addr, peer net.IP) bool {
+	ip, ok := netip.AddrFromSlice(peer)
+	return ok && publicIPv4(ip.Unmap())
+}
+
+type sessionBudget struct {
+	limit *rate.Limiter
+	refs  int
+}
+
+type relayPool struct {
+	publicIP    net.IP
+	ports       []uint16
+	logger      *slog.Logger
+	total       *rate.Limiter
+	sessionMbps int
+
+	mu          sync.Mutex
+	active      map[int]*relayConn
+	sessions    map[string]*sessionBudget
+	lastWarning time.Time
+}
+
+func bandwidth(mbps int) *rate.Limiter {
+	return rate.NewLimiter(rate.Limit(mbps)*125000, 64*1024)
+}
+
+func newRelayPool(ip netip.Addr, cfg EmbeddedConfig, logger *slog.Logger) *relayPool {
+	return &relayPool{
+		publicIP: ip.AsSlice(), ports: cfg.RelayPorts, logger: logger,
+		total: bandwidth(cfg.MaxBandwidthMbps), sessionMbps: cfg.MaxSessionBandwidthMbps,
+		active: make(map[int]*relayConn), sessions: make(map[string]*sessionBudget),
+	}
+}
+
+// 配置在创建池之前已校验。UDP 和 TCP 入口共享同一组 UDP 中继端口。
+func (p *relayPool) Validate() error { return nil }
+
+func (p *relayPool) AllocatePacketConn(req pion.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	if req.Network != "udp4" && req.Network != "udp" {
+		return nil, nil, net.UnknownNetworkError(req.Network)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var bindErr error
+	for _, candidate := range p.ports {
+		port := int(candidate)
+		if p.active[port] != nil || (req.RequestedPort != 0 && req.RequestedPort != port) {
+			continue
+		}
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
+		if err != nil {
+			bindErr = err
+			continue
+		}
+		budget := p.sessions[req.UserID]
+		if budget == nil {
+			budget = &sessionBudget{limit: bandwidth(p.sessionMbps)}
+			p.sessions[req.UserID] = budget
+		}
+		budget.refs++
+		conn := &relayConn{PacketConn: udp, pool: p, port: port, user: req.UserID, limit: budget.limit}
+		p.active[port] = conn
+		p.logger.Info("TURN relay allocated", "port", port, "active", len(p.active), "capacity", len(p.ports))
+		return conn, &net.UDPAddr{IP: p.publicIP, Port: port}, nil
+	}
+	if time.Since(p.lastWarning) >= 5*time.Second {
+		p.lastWarning = time.Now()
+		p.logger.Warn("TURN 无可用中继端口", "active", len(p.active), "capacity", len(p.ports), "bind_error", bindErr)
+	}
+	return nil, nil, errors.New("no available TURN relay port")
+}
+
+// TCP 仅用于客户端到 TURN 的连接；WebRTC 对等端仍使用 UDP。
+func (*relayPool) AllocateListener(pion.AllocateListenerConfig) (net.Listener, net.Addr, error) {
+	return nil, nil, net.ErrClosed
+}
+
+func (*relayPool) AllocateConn(pion.AllocateConnConfig) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+
+type relayConn struct {
+	net.PacketConn
+	pool      *relayPool
+	port      int
+	user      string
+	limit     *rate.Limiter
+	bytes     atomic.Int64
+	dropped   atomic.Int64
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *relayConn) consume(n int) bool {
+	now := time.Now()
+	if !c.limit.AllowN(now, n) || !c.pool.total.AllowN(now, n) {
+		c.dropped.Add(1)
+		return false
+	}
+	return true
+}
+
+func (c *relayConn) activePeer(port int) bool {
+	c.pool.mu.Lock()
+	defer c.pool.mu.Unlock()
+	return port != c.port && c.pool.active[port] != nil
+}
+
+// 双方都分配到本机中继时，直接经回环转发，不要求 VPS 提供 NAT 回流。
+// 只允许投递到池内正在使用的另一端口，不把公网地址当作任意本地服务入口。
+func (c *relayConn) WriteTo(data []byte, addr net.Addr) (int, error) {
+	peer, ok := addr.(*net.UDPAddr)
+	if !ok || !allowPeer(nil, peer.IP) {
+		return len(data), nil
+	}
+	if peer.IP.Equal(c.pool.publicIP) {
+		if !c.activePeer(peer.Port) {
+			return len(data), nil
+		}
+		addr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: peer.Port}
+	}
+	if !c.consume(len(data)) {
+		return len(data), nil
+	}
+	n, err := c.PacketConn.WriteTo(data, addr)
+	c.bytes.Add(int64(n))
+	return n, err
+}
+
+func (c *relayConn) ReadFrom(data []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(data)
+		if err != nil {
+			return 0, nil, err
+		}
+		peer := addr.(*net.UDPAddr)
+		if peer.IP.IsLoopback() && c.activePeer(peer.Port) {
+			addr = &net.UDPAddr{IP: c.pool.publicIP, Port: peer.Port}
+		} else if !allowPeer(nil, peer.IP) {
+			continue
+		}
+		if c.consume(n) {
+			c.bytes.Add(int64(n))
+			return n, addr, nil
+		}
+	}
+}
+
+func (c *relayConn) Close() error {
+	c.closeOnce.Do(func() {
+		p := c.pool
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		c.closeErr = c.PacketConn.Close()
+		delete(p.active, c.port)
+		budget := p.sessions[c.user]
+		budget.refs--
+		if budget.refs == 0 {
+			delete(p.sessions, c.user)
+		}
+		p.logger.Info("TURN relay released", "port", c.port, "active", len(p.active),
+			"bytes", c.bytes.Load(), "rate_drops", c.dropped.Load())
+	})
+	return c.closeErr
+}

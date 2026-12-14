@@ -1,6 +1,7 @@
 #include "network/SignalingRouter.h"
 
 #include "mod/Global.h"
+#include "mod/JoinDiagnostics.h"
 #include "network/AsyncUtil.h"
 
 #include "mc/deps/core/utility/pub_sub/Subscription.h"
@@ -8,6 +9,8 @@
 #include "mc/deps/nether_net/signaling/MessageReceived.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -21,14 +24,106 @@ NetherNet::SignalingEvents::MessageReceived::MessageReceived() = default;
 namespace bedlink::network {
 
 namespace {
-std::string_view signalKind(std::string_view data) {
-    if (data.starts_with("CONNECTREQUEST ")) return "CONNECTREQUEST";
-    if (data.starts_with("CONNECTRESPONSE ")) return "CONNECTRESPONSE";
-    if (data.starts_with("CANDIDATEADD ")) return "CANDIDATEADD";
+bool startsWithIgnoreCase(std::string_view value, std::string_view prefix) {
+    if (value.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        auto a = static_cast<unsigned char>(value[i]);
+        auto b = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+std::string_view extractCandidateType(std::string_view line) {
+    constexpr std::string_view marker = " typ ";
+    auto pos = line.find(marker);
+    if (pos == std::string_view::npos) return {};
+    auto rest = line.substr(pos + marker.size());
+    auto end  = rest.find_first_of(" \t\r\n");
+    return rest.substr(0, end);
+}
+
+std::string summarizeSdpCandidates(std::string_view kind, std::string_view data) {
+    size_t host = 0, srflx = 0, prflx = 0, relay = 0, other = 0;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        auto next = data.find('\n', pos);
+        auto line = data.substr(pos, next == std::string_view::npos ? std::string_view::npos : next - pos);
+        if (line.find("a=candidate:") != std::string_view::npos) {
+            auto typ = extractCandidateType(line);
+            if (typ == "host") ++host;
+            else if (typ == "srflx") ++srflx;
+            else if (typ == "prflx") ++prflx;
+            else if (typ == "relay") ++relay;
+            else ++other;
+        }
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    if (host + srflx + prflx + relay + other == 0) return std::string(kind);
+    std::string out(kind);
+    out += ", sdp=h" + std::to_string(host);
+    out += "/s" + std::to_string(srflx);
+    out += "/p" + std::to_string(prflx);
+    out += "/r" + std::to_string(relay);
+    if (other > 0) out += "/o" + std::to_string(other);
+    return out;
+}
+
+std::string signalSummary(std::string_view data) {
+    if (data.starts_with("CONNECTREQUEST ")) return summarizeSdpCandidates("CONNECTREQUEST", data);
+    if (data.starts_with("CONNECTRESPONSE ")) return summarizeSdpCandidates("CONNECTRESPONSE", data);
+    if (data.starts_with("CANDIDATEADD ")) {
+        if (auto typ = extractCandidateType(data); !typ.empty()) {
+            std::string out("CANDIDATEADD, typ=");
+            out.append(typ);
+            return out;
+        }
+        return "CANDIDATEADD";
+    }
     if (data.starts_with("CONNECTERROR ")) return "CONNECTERROR";
     return "?";
 }
 } // namespace
+
+RelayServerStats summarizeRelayServers(std::vector<NetherNet::StunRelayServer> const& servers) {
+    RelayServerStats stats;
+    stats.total = servers.size();
+    for (auto const& server : servers) {
+        if (startsWithIgnoreCase(server.mUri, "turn:") || startsWithIgnoreCase(server.mUri, "turns:")) {
+            ++stats.turn;
+        } else if (startsWithIgnoreCase(server.mUri, "stun:") || startsWithIgnoreCase(server.mUri, "stuns:")) {
+            ++stats.stun;
+        }
+        if (!server.mUsername.empty() && !server.mPassword.empty()) {
+            ++stats.withCredentials;
+        }
+    }
+    return stats;
+}
+
+std::vector<NetherNet::StunRelayServer> mergeRelayServers(
+    std::vector<NetherNet::StunRelayServer> const& primary,
+    std::vector<NetherNet::StunRelayServer> const& fallback
+) {
+    std::vector<NetherNet::StunRelayServer> merged;
+    merged.reserve(primary.size() + fallback.size());
+    auto appendUnique = [&](std::vector<NetherNet::StunRelayServer> const& list) {
+        for (auto const& server : list) {
+            if (server.mUri.empty()) continue;
+            bool exists = std::ranges::any_of(merged, [&](auto const& existing) {
+                return existing.mUri == server.mUri && existing.mUsername == server.mUsername
+                    && existing.mPassword == server.mPassword;
+            });
+            if (!exists) {
+                merged.push_back(server);
+            }
+        }
+    };
+    appendUnique(primary);
+    appendUnique(fallback);
+    return merged;
+}
 
 std::optional<uint64_t> toP2PId(NetherNet::NetworkID const& id) {
     if (auto const* p2p = std::get_if<NetherNet::P2P::NetworkID>(&id)) {
@@ -102,12 +197,27 @@ void SignalingRouter::setOutboundSink(OutboundSink sink) {
 }
 
 void SignalingRouter::applyRelayConfig(uint64_t localId, std::vector<NetherNet::StunRelayServer> servers) {
+    auto stats = summarizeRelayServers(servers);
     {
         std::unique_lock lock(mRouteMutex);
         mRelayConfigs[localId] = std::move(servers);
     }
+    bool applied = false;
     for (auto const& binding : liveBindings()) {
-        if (binding->localId == localId) updateRelayConfig(binding);
+        if (binding->localId == localId) {
+            updateRelayConfig(binding);
+            applied = true;
+        }
+    }
+    if (!applied) {
+        logger.info(tr(
+            "network.relay_queued",
+            localId,
+            stats.total,
+            stats.stun,
+            stats.turn,
+            stats.withCredentials
+        ));
     }
 }
 
@@ -121,7 +231,49 @@ void SignalingRouter::updateRelayConfig(std::shared_ptr<TransportBinding> const&
         if (it == mRelayConfigs.end()) return;
         servers = it->second;
     }
+    // 合并保留原版 Microsoft/PlayFab TURN 配置，避免无自建 TURN 的大厅用纯 STUN 覆盖掉原版中继。
+    size_t nativeCount = binding->nativeRelayConfig ? binding->nativeRelayConfig->size() : 0;
+    auto   merged      = binding->nativeRelayConfig ? mergeRelayServers(servers, *binding->nativeRelayConfig)
+                                                    : mergeRelayServers(servers, {});
+    if (merged.empty()) return;
+    struct ResetApplying {
+        bool& flag;
+        ~ResetApplying() { flag = false; }
+    } guard{binding->applyingRelay};
+    binding->applyingRelay = true;
+    binding->transport->SetRelayConfig(merged);
+    auto stats = summarizeRelayServers(merged);
+    logger.info(tr(
+        "network.relay_applied",
+        binding->localId,
+        stats.total,
+        stats.stun,
+        stats.turn,
+        stats.withCredentials,
+        nativeCount
+    ));
+}
+
+void SignalingRouter::restoreNativeRelayConfig(std::shared_ptr<TransportBinding> const& binding) {
+    if (!binding) return;
+    std::lock_guard lock(binding->mutex);
+    if (!binding->nativeRelayConfig || shouldKeepBedLinkRelay(binding->localId)) return;
+    auto servers = *binding->nativeRelayConfig;
+    struct ResetApplying {
+        bool& flag;
+        ~ResetApplying() { flag = false; }
+    } guard{binding->applyingRelay};
+    binding->applyingRelay = true;
     binding->transport->SetRelayConfig(servers);
+    auto stats = summarizeRelayServers(servers);
+    logger.debug(tr(
+        "network.relay_restored",
+        binding->localId,
+        stats.total,
+        stats.stun,
+        stats.turn,
+        stats.withCredentials
+    ));
 }
 
 void SignalingRouter::setPublishedSession(uint64_t session) {
@@ -203,6 +355,7 @@ bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId, Tran
         // 同一 P2P ID 可能有多个传输，只有发起 connect 的实例持有本次 WebRTC 会话。
         mJoinTransport = binding;
     }
+    diag::event("guest_transport old={} new={} host={}", previous, localId, hostId);
     logger.info(tr("network.guest_transport_ready", localId, hostId, previous));
     return true;
 }
@@ -217,6 +370,7 @@ void SignalingRouter::clearJoinTarget() {
         mJoinTarget.reset();
         mBindGuest = {};
     }
+    restoreNativeRelayConfig(previous);
     updateFallback(previous);
 }
 
@@ -231,6 +385,7 @@ void SignalingRouter::clearRoutes() {
         mRelayConfigs.clear();
     }
     for (auto& binding : liveBindings()) {
+        restoreNativeRelayConfig(binding);
         updateFallback(binding);
     }
 }
@@ -253,15 +408,18 @@ bool SignalingRouter::sendOutbound(uint64_t from, uint64_t to, std::string const
         std::lock_guard lock(mSinkMutex);
         sink = mOutboundSink;
     }
-    if (!sink || !sink(from, to, data)) {
+    bool queued = sink && sink(from, to, data);
+    diag::event("signal_out from={} to={} bytes={} queued={}", from, to, data.size(), queued);
+    if (!queued) {
         logger.warn(tr("network.signal_out_failed", from, to));
         return false;
     }
-    logger.info(tr("network.signal_out", from, to, data.size(), signalKind(data)));
+    logger.info(tr("network.signal_out", from, to, data.size(), signalSummary(data)));
     return true;
 }
 
 bool SignalingRouter::deliver(uint64_t from, uint64_t to, std::string const& data, std::string const& messageId) {
+    diag::event("signal_in from={} to={} bytes={}", from, to, data.size());
     std::shared_ptr<TransportBinding> binding;
     {
         std::shared_lock lock(mRouteMutex);
@@ -269,12 +427,16 @@ bool SignalingRouter::deliver(uint64_t from, uint64_t to, std::string const& dat
             binding = mJoinTransport.lock();
         } else {
             auto it = mAuthorizedGuests.find({to, from});
-            if (it == mAuthorizedGuests.end() || it->second <= std::chrono::steady_clock::now()) return false;
+            if (it == mAuthorizedGuests.end() || it->second <= std::chrono::steady_clock::now()) {
+                diag::event("signal_drop from={} to={} cause=no_active_route", from, to);
+                return false;
+            }
             lock.unlock();
             binding = findLocalTransport(to);
         }
     }
     if (!binding) {
+        diag::event("signal_drop from={} to={} cause=no_transport", from, to);
         logger.warn(tr("network.signal_in_no_transport", to));
         return false;
     }
@@ -282,10 +444,12 @@ bool SignalingRouter::deliver(uint64_t from, uint64_t to, std::string const& dat
     std::lock_guard lock(binding->mutex);
     auto channel = binding->channel.lock();
     if (!channel || !channel->dispatch(from, data, messageId)) {
+        diag::event("signal_drop from={} to={} cause=no_handler", from, to);
         logger.warn(tr("network.signal_in_no_handler", from, to));
         return false;
     }
-    logger.info(tr("network.signal_in", from, to, data.size(), signalKind(data)));
+    diag::event("signal_dispatched from={} to={} bytes={}", from, to, data.size());
+    logger.info(tr("network.signal_in", from, to, data.size(), signalSummary(data)));
     return true;
 }
 
@@ -301,6 +465,10 @@ TransportPtr SignalingRouter::trackTransport(TransportPtr transport, uint64_t lo
             binding = std::make_shared<TransportBinding>();
             binding->localId   = localId;
             binding->transport = std::move(transport);
+            if (auto pending = mPendingNativeRelays.find(raw); pending != mPendingNativeRelays.end()) {
+                binding->nativeRelayConfig = std::move(pending->second);
+                mPendingNativeRelays.erase(pending);
+            }
             slot = binding;
         }
     }
@@ -363,6 +531,28 @@ bool SignalingRouter::hasActiveRoute(uint64_t localId) const {
            });
 }
 
+bool SignalingRouter::shouldKeepBedLinkRelay(uint64_t localId) const {
+    std::shared_lock routes(mRouteMutex);
+    auto it = mRelayConfigs.find(localId);
+    return it != mRelayConfigs.end() && !it->second.empty();
+}
+
+std::optional<std::vector<NetherNet::StunRelayServer>> SignalingRouter::getBedLinkRelayConfig(uint64_t localId) const {
+    std::shared_lock routes(mRouteMutex);
+    auto it = mRelayConfigs.find(localId);
+    if (it == mRelayConfigs.end() || it->second.empty()) return std::nullopt;
+    return it->second;
+}
+
+void SignalingRouter::cacheUnboundNativeRelay(
+    Transport*                                     transport,
+    std::vector<NetherNet::StunRelayServer> const& config
+) {
+    if (!transport || config.empty()) return;
+    std::lock_guard lock(mBindingMutex);
+    mPendingNativeRelays[transport] = config;
+}
+
 void SignalingRouter::updateFallback(std::shared_ptr<TransportBinding> const& binding) {
     if (!binding) {
         return;
@@ -394,6 +584,10 @@ void SignalingRouter::reset() {
     setOutboundSink({});
     for (auto& binding : liveBindings()) {
         std::lock_guard lock(binding->mutex);
+        if (binding->nativeRelayConfig) {
+            binding->transport->SetRelayConfig(*binding->nativeRelayConfig);
+            binding->nativeRelayConfig.reset();
+        }
         if (auto current = binding->channel.lock()) {
             binding->transport->SetSignalingInterface(current->native());
             binding->channel.reset();
@@ -401,6 +595,7 @@ void SignalingRouter::reset() {
     }
     std::lock_guard lock(mBindingMutex);
     mBindings.clear();
+    mPendingNativeRelays.clear();
 }
 
 } // namespace bedlink::network

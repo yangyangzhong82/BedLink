@@ -63,6 +63,7 @@ const bedlinkPage = (() => {
         const pending = t.useRef("");
         const mounted = t.useRef(false);
         const settingsInitialized = t.useRef(false);
+        const joiningRoom = t.useRef("");
 
         t.useEffect(() => {
             mounted.current = true;
@@ -84,6 +85,18 @@ const bedlinkPage = (() => {
                         setBusy(false);
                         setNotice(next.result.message);
                         if (next.result.saved && !settingsOnly) setSettings(false);
+                        if (next.result.message) joiningRoom.current = "";
+                    }
+                    // 只关闭发起本次加入的面板。重新打开大厅仍可主动离房。
+                    if (joiningRoom.current && !pending.current && !next.pending) {
+                        if (next.room !== joiningRoom.current || next.host || next.error) {
+                            joiningRoom.current = "";
+                        } else if (next.joinSubmitted) {
+                            joiningRoom.current = "";
+                            close();
+                            request({ kind: "join_panel_close", id: "close" }).catch(() => {});
+                            return;
+                        }
                     }
                 } catch (error) {
                     if (mounted.current) setNotice(String(error));
@@ -96,6 +109,7 @@ const bedlinkPage = (() => {
 
         async function act(kind, args) {
             if (pending.current) return;
+            joiningRoom.current = kind === "join" ? args.room : "";
             const id = String(Date.now()) + "-" + (++serial);
             pending.current = id;
             setBusy(true);
@@ -104,6 +118,7 @@ const bedlinkPage = (() => {
                 await request(Object.assign({ kind, id }, args));
             } catch (error) {
                 if (!mounted.current) return;
+                joiningRoom.current = "";
                 pending.current = "";
                 setBusy(false);
                 setNotice(String(error));

@@ -16,12 +16,14 @@
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/client/ClientCancelJoinLevelEvent.h"
 #include "ll/api/event/client/ClientExitLevelEvent.h"
+#include "ll/api/event/client/ClientJoinLevelEvent.h"
+#include "ll/api/event/client/ClientStartJoinLevelEvent.h"
 #include "ll/api/event/command/ClientCommandRegisterEvent.h"
-#include "ll/api/memory/Hook.h"
+#include "mod/HookDiagnostics.h"
 #include "ll/api/service/TargetedBedrock.h"
 #include "mc/client/events/PlayerJoinWorldContext.h"
 #include "mc/client/game/ClientInstance.h"
-#include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/network/GameConnectionInfo.h"
@@ -114,9 +116,8 @@ struct WorldJoin {
         // 大厅回注的是远程信令。LAN 分支不生成客机身份断言，普通 WebRTC 又不会自动选中 NetherNet。
         Social::GameConnectionInfo connection(Social::ConnectionType::WebSocketsWebRTCSignaling, address);
         connection.mTransportType = TransportLayer::NetherWebSockets;
-        client.getMinecraftGame_DEPRECATED().joinRemoteServerWithAddress(
-            std::move(connection), roomName, worldName, NetworkType::External, cancelled, PlayerJoinWorldContext{}
-        );
+        // 让原版外服进度页负责启动连接和处理取消，避免在场景之外再发起一次连接。
+        client.startExternalNetworkWorld(std::move(connection), roomName, PlayerJoinWorldContext{});
     }
 };
 
@@ -172,6 +173,8 @@ struct Lobby {
     bool                                           hasLocalPlayer = false;
     std::optional<WorldJoin>                       worldJoin;
     std::shared_ptr<bool>                          joinCancelled;
+    bool                                           joinSubmitted = false;
+    std::string                                    lastJoinScreen;
     bool                                           host = false, ready = false, connectionLogged = false;
     std::optional<Publication>                    publication;
     std::string                                    publishNotice;
@@ -199,12 +202,16 @@ struct Lobby {
     void clearRoom() {
         if (host && publication) setPublished(false);
         guestClient = nullptr;
+        joinSubmitted = false;
+        lastJoinScreen.clear();
         worldJoin.reset();
         if (joinCancelled) {
             *joinCancelled = true;
             joinCancelled.reset();
         }
         if (!room.empty()) {
+            diag::event("room_leave role={} local={}", host ? "host" : "guest", localId);
+            if (!host) diag::guestAttempt = 0;
             router.setOutboundSink({});
             router.clearRoutes();
         }
@@ -339,6 +346,7 @@ struct Lobby {
             }
             ));
         });
+        diag::event("room_enter role={} local={}", asHost ? "host" : "guest", localId);
         logger.info(tr("lobby.room", room));
     }
 
@@ -445,9 +453,12 @@ struct Lobby {
             auto relays = relayServers(p);
             WorldJoin join{peer, p.at("roomName").get<std::string>(), p.at("worldName").get<std::string>(),
                            std::make_shared<bool>(false)};
+            static uint64_t nextAttempt = 0;
+            diag::guestAttempt = ++nextAttempt;
             enterRoom(requestedRoom, false);
             grantEnd = Clock::now() + ttl;
             router.applyRelayConfig(localId, std::move(relays));
+            diag::event("join_approved guest={} host={} ttl={}", localId, peer, ttl.count());
             router.setJoinTarget(localId, peer, [weak = std::weak_ptr(socket), id = room](uint64_t actualId) {
                 auto ws = weak.lock();
                 return ws && ws->send(frame("room.bind_guest", {{"roomId", id}, {"guestNetherNetId", actualId}}, "bind_guest"));
@@ -462,17 +473,21 @@ struct Lobby {
                 retryUpdate = {};
                 syncError = {};
             } else if (type == "room.guest_bound" && !host) {
+                auto previous = localId;
                 localId = p.at("guestNetherNetId").get<uint64_t>();
+                diag::event("guest_bound old={} new={}", previous, localId);
                 logger.info(tr("lobby.bind_confirmed", localId));
             } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
                 router.applyRelayConfig(localId, relayServers(p));
                 router.authorizeGuest(localId, guest, ttl);
+                diag::event("peer_authorized host={} guest={} ttl={}", localId, guest, ttl.count());
                 logger.info(tr("lobby.peer_authorized", guest, ttl.count(), xboxLobbyJoinability(), xboxBroadcastSetting()));
             } else if (type == "room.peer_left" && host) {
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
                 router.revokeGuest(localId, guest);
+                diag::event("peer_left host={} guest={}", localId, guest);
                 logger.info(tr("lobby.peer_left", guest));
             } else if (type == "signal.deliver" && p.at("to") == localId) {
                 router.deliver(
@@ -574,7 +589,11 @@ struct Lobby {
                 syncWorld(now);
             }
         }
-        if (joinCancelled && (*joinCancelled || guestExited.exchange(false)) && pending.empty()) {
+        // 有未完成请求时保留退出通知，直到当前尝试可以离房。
+        if (joinCancelled && pending.empty() && (*joinCancelled || guestExited.load())) {
+            diag::event("join_cleanup cancelled={} exit_event={} submitted={}",
+                        *joinCancelled, guestExited.load(), joinSubmitted);
+            joinSubmitted = false;
             *joinCancelled = true;
             worldJoin.reset();
             router.clearJoinTarget();
@@ -627,7 +646,7 @@ std::shared_ptr<Lobby> lobby;
 bool                   addressConfigured = false;
 Clock::time_point      nextTick{};
 ll::event::ListenerPtr commandListener;
-ll::event::ListenerPtr cancelJoinListener, exitLevelListener;
+ll::event::ListenerPtr startJoinListener, joinLevelListener, cancelJoinListener, exitLevelListener;
 
 void disconnectLobby() {
     std::lock_guard lock(mutex);
@@ -647,8 +666,17 @@ void tickLobby(ClientInstance& client) {
     lobby->hasLocalPlayer = client.getLocalPlayer() != nullptr;
     try {
         lobby->tick();
+        if (lobby->joinSubmitted && !lobby->hasLocalPlayer && guestClient.load() == &client) {
+            auto& stack = client.getMainSceneStackInterface();
+            auto screen = stack.isEmpty() ? std::string("<empty>") : stack.getScreenName();
+            if (screen != lobby->lastJoinScreen) {
+                diag::event("join_screen name={}", screen);
+                lobby->lastJoinScreen = std::move(screen);
+            }
+        }
         auto join = std::exchange(lobby->worldJoin, std::nullopt);
         if (join) {
+            diag::event("join_dequeued host={} cancelled={}", join->hostId, *join->cancelled);
             if (client.getLocalPlayer()) {
                 lobby->setError("lobby.join_from_menu");
                 *join->cancelled = true;
@@ -657,7 +685,13 @@ void tickLobby(ClientInstance& client) {
             guestClient = &client;
             lock.unlock();
             logger.info(tr("lobby.join_world", join->worldName, join->hostId));
+            diag::event("join_native_enter host={} entry=startExternalNetworkWorld", join->hostId);
             join->start(client);
+            lock.lock();
+            bool current = lobby && lobby->joinCancelled == join->cancelled;
+            if (current) lobby->joinSubmitted = !*join->cancelled && !guestExited.load();
+            diag::event("join_native_return host={} current={} cancelled={} exit_event={}",
+                        join->hostId, current, *join->cancelled, guestExited.load());
         }
     } catch (LobbyError const& error) {
         lobby->failed(error.key, error.what());
@@ -709,6 +743,9 @@ LL_TYPE_INSTANCE_HOOK(
     bool denied = reason == Reason::NotAllowed || reason == Reason::SessionAccessDenied
                || reason == Reason::NetherNetIdentityNotAllowed;
     bool joining = guestClient.load() == &this->mClient;
+    if (joining || source.mType == NetworkIdentifier::Type::NetherNet) {
+        diag::event("client_disconnect reason={} stage={} joining={}", static_cast<int>(reason), static_cast<int>(stage), joining);
+    }
     if ((joining && (denied || !this->mIsLoggedIn))
         || (denied && source.mType == NetworkIdentifier::Type::NetherNet)) {
         auto key = denied && joining ? "lobby.join_access_denied" : "lobby.join_disconnected";
@@ -717,7 +754,8 @@ LL_TYPE_INSTANCE_HOOK(
     origin(source, reason, stage, message, body, skipMessage, telemetry);
 }
 
-using LobbyUpdateHookRegistrar = ll::memory::HookRegistrar<LobbyUpdateHook, GuestJoinDisconnectHook>;
+using LobbyUpdateHookRegistrar = diag::ObservedRegistrar<
+    BEDLINK_OBSERVE(LobbyUpdateHook), BEDLINK_OBSERVE(GuestJoinDisconnectHook)>;
 
 std::string_view roomCreationBlockedKey(Lobby const* lobby, uint64_t& session) {
     if (!lobby || !lobby->ready) return "lobby.offline";
@@ -788,6 +826,7 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) t
         );
         s.requestedRoom = arg;
     } else {
+        if (!s.host) diag::write("guest_leave_requested");
         if (s.host && s.publication) s.setPublished(false);
         s.publication.reset();
         s.send(
@@ -903,6 +942,7 @@ nlohmann::json lobbyPageState() {
     };
     return {{"rooms", std::move(rooms)}, {"room", lobby ? lobby->room : ""}, {"pending", lobby && !lobby->pending.empty()},
             {"host", lobby && lobby->host},
+            {"joinSubmitted", lobby && lobby->joinSubmitted && !guestExited.load() && lobby->pending.empty()},
             {"canCreate", blockedKey.empty()}, {"createBlockedReason", std::move(createBlockedReason)},
             {"publishNotice", lobby ? lobby->publishNotice : ""},
             {"error", std::move(error)}, {"status", status}, {"retryMessage", retryMessage},
@@ -961,14 +1001,25 @@ bool applyLobbySettings(std::string const& url, bool autoConnect) {
 void enableLobby() {
     LobbyUpdateHookRegistrar::hook();
     auto& bus = ll::event::EventBus::getInstance();
-    auto guestEnded = [](auto& event) {
+    startJoinListener = bus.emplaceListener<ll::event::ClientStartJoinLevelEvent>([](auto& event) {
+        if (guestClient.load() == &event.self()) diag::write("client_start_join_level");
+    });
+    joinLevelListener = bus.emplaceListener<ll::event::ClientJoinLevelEvent>([](auto& event) {
+        if (guestClient.load() == &event.self()) diag::write("client_join_level");
+    });
+    auto guestEnded = [](auto& event, std::string_view stage) {
         // 退出时实例可能正在析构，只比对发起入房的客户端地址。
         if (auto* joiningClient = guestClient.load(); joiningClient && joiningClient == &event.self()) {
+            diag::write(stage);
             if (!guestExited.exchange(true)) logger.info(tr("lobby.guest_exit"));
         }
     };
-    cancelJoinListener = bus.emplaceListener<ll::event::ClientCancelJoinLevelEvent>(guestEnded);
-    exitLevelListener = bus.emplaceListener<ll::event::ClientExitLevelEvent>(guestEnded);
+    cancelJoinListener = bus.emplaceListener<ll::event::ClientCancelJoinLevelEvent>(
+        [guestEnded](auto& event) { guestEnded(event, "client_cancel_join_level"); }
+    );
+    exitLevelListener = bus.emplaceListener<ll::event::ClientExitLevelEvent>(
+        [guestEnded](auto& event) { guestEnded(event, "client_exit_level"); }
+    );
     commandListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCommandRegisterEvent>(
         [](ll::event::ClientCommandRegisterEvent& event) {
             if (event.commandRegistry().findCommand("bedlink")) return;
@@ -989,6 +1040,10 @@ void enableLobby() {
 void disableLobby() {
     LobbyUpdateHookRegistrar::unhook();
     auto& bus = ll::event::EventBus::getInstance();
+    bus.removeListener(startJoinListener);
+    bus.removeListener(joinLevelListener);
+    startJoinListener.reset();
+    joinLevelListener.reset();
     bus.removeListener(cancelJoinListener);
     bus.removeListener(exitLevelListener);
     cancelJoinListener.reset();

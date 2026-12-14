@@ -1,4 +1,5 @@
 #include "mod/Entry.h"
+#include "mod/JoinDiagnostics.h"
 
 #include "Config/ConfigManager.h"
 #include "I18n/I18n.h"
@@ -50,6 +51,7 @@ bool Entry::load() {
 
 bool Entry::enable() {
     getSelf().getLogger().debug("Enabling...");
+    diag::start();
     network::enableNetherNetHooks();
     signaling::enableLobby();
     ui::enableLobbySettings();
@@ -65,6 +67,7 @@ bool Entry::disable() {
     ui::disableLobbyPage();
     signaling::disableLobby();
     network::disableNetherNetHooks();
+    diag::stop();
     logger.info(tr("mod.disabled"));
     return true;
 }

@@ -162,6 +162,12 @@
     "network.signal_in_no_handler": "Cannot deliver signal {} -> {}: transport has no signaling event handler",
     "network.broadcast_changed": "Local world Xbox broadcast mode changed from {} to {}. Minecraft still verifies player admission.",
     "network.broadcast_unchanged": "Local world Xbox broadcast mode remains {}, multiplayer={}. Minecraft still verifies player admission.",
-    "network.host_started": "Local world started hosting, NetherNet ID: {}",
-    "network.host_stopped": "Local world stopped hosting"
+    "network.host_started": "Local world started hosting, NetherNet ID: {}, Trickle ICE enabled (originally disabled: {})",
+    "network.host_stopped": "Local world stopped hosting",
+    "network.relay_applied": "Applied relay config to transport {}: {} total ({} STUN, {} TURN, {} with credentials; {} native).",
+    "network.relay_queued": "Queued relay config for {} (awaiting transport): {} total ({} STUN, {} TURN, {} with credentials).",
+    "network.relay_blocked": "Blocked empty native relay override for transport {} ({} total, {} STUN, {} TURN, {} with credentials); keeping active relay config.",
+    "network.relay_merged": "Merged native and BedLink relay config for transport {}: native {} ({} STUN, {} TURN, {} with credentials) -> active {} ({} STUN, {} TURN, {} with credentials).",
+    "network.relay_native": "Native relay config updated for transport {}: {} total ({} STUN, {} TURN, {} with credentials).",
+    "network.relay_restored": "Restored native relay config for transport {}: {} total ({} STUN, {} TURN, {} with credentials)."
 }

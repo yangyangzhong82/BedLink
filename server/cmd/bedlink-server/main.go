@@ -68,6 +68,18 @@ func run(logger *slog.Logger, level *slog.LevelVar) error {
 			servers = append(servers, url)
 		}
 	}
+	if cfg.EmbeddedTURN != nil && cfg.EmbeddedTURN.Enabled {
+		if len(cfg.TURN.URLs) != 0 || cfg.TURN.StaticAuthSecret != "" {
+			return fmt.Errorf("内置 TURN 与外部 TURN 不能同时启用，请清空 turn.urls 和 turn.staticAuthSecret")
+		}
+		relay, local, err := turn.StartEmbedded(*cfg.EmbeddedTURN, *path, logger)
+		if err != nil {
+			return fmt.Errorf("无法启动内置 TURN：%w", err)
+		}
+		defer relay.Close()
+		cfg.TURN.URLs = local.URLs
+		cfg.TURN.StaticAuthSecret = local.StaticAuthSecret
+	}
 	issuer, err := turn.NewCredentialIssuer(cfg.TURN)
 	if err != nil {
 		return fmt.Errorf("TURN 配置无效：%w", err)

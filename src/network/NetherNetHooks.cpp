@@ -3,11 +3,12 @@
 #include "mod/Global.h"
 #include "network/SignalingRouter.h"
 
-#include "ll/api/memory/Hook.h"
+#include "mod/HookDiagnostics.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
 #include "mc/deps/core/threading/IAsyncResult.h"
+#include "mc/deps/identity/edu_common/MessToken.h"
 #include "mc/deps/nether_net/SimpleNetworkInterfaceImpl.h"
 #include "mc/network/ClientNetherNetConnector.h"
 #include "mc/network/ConnectionDefinition.h"
@@ -176,6 +177,71 @@ LL_TYPE_INSTANCE_HOOK(
     origin(binding->wrap(signaling));
 }
 
+// 合并保护活跃 BedLink 会话期间的中继配置：保留原版 TURN，同时拦截原版空列表覆盖。
+LL_TYPE_INSTANCE_HOOK(
+    SetRelayConfigHook,
+    ll::memory::HookPriority::Normal,
+    NetherNet::SimpleNetworkInterfaceImpl,
+    &NetherNet::SimpleNetworkInterfaceImpl::$SetRelayConfig,
+    void,
+    std::vector<NetherNet::StunRelayServer> const& config
+) {
+    auto&      router    = SignalingRouter::getInstance();
+    Transport* transport = thisFor<Transport>();
+    auto       binding   = router.findTransport(transport);
+    if (!binding) {
+        router.cacheUnboundNativeRelay(transport, config);
+        origin(config);
+        return;
+    }
+    std::lock_guard lock(binding->mutex);
+    if (binding->applyingRelay) {
+        origin(config);
+        return;
+    }
+    auto nativeStats = summarizeRelayServers(config);
+    if (auto bedlink = router.getBedLinkRelayConfig(binding->localId)) {
+        if (config.empty()) {
+            logger.info(tr(
+                "network.relay_blocked",
+                binding->localId,
+                nativeStats.total,
+                nativeStats.stun,
+                nativeStats.turn,
+                nativeStats.withCredentials
+            ));
+            return;
+        }
+        binding->nativeRelayConfig = config;
+        auto merged                = mergeRelayServers(*bedlink, config);
+        auto mergedStats           = summarizeRelayServers(merged);
+        logger.info(tr(
+            "network.relay_merged",
+            binding->localId,
+            nativeStats.total,
+            nativeStats.stun,
+            nativeStats.turn,
+            nativeStats.withCredentials,
+            mergedStats.total,
+            mergedStats.stun,
+            mergedStats.turn,
+            mergedStats.withCredentials
+        ));
+        origin(merged);
+        return;
+    }
+    binding->nativeRelayConfig = config;
+    logger.info(tr(
+        "network.relay_native",
+        binding->localId,
+        nativeStats.total,
+        nativeStats.stun,
+        nativeStats.turn,
+        nativeStats.withCredentials
+    ));
+    origin(config);
+}
+
 LL_TYPE_INSTANCE_HOOK(
     ServerHostHook,
     ll::memory::HookPriority::Normal,
@@ -185,7 +251,11 @@ LL_TYPE_INSTANCE_HOOK(
     ConnectionDefinition const& definition,
     PrivateKeyManager const&    keys
 ) {
-    bool ok = origin(definition, keys);
+    // 原版禁用 Trickle ICE 时，房主创建 PeerConnection 前会清空 STUN/TURN 列表，导致跨网 NAT 无法走中继。
+    ConnectionDefinition adjusted           = definition;
+    bool const           originallyDisabled = definition.disableTrickleIce;
+    adjusted.disableTrickleIce              = false;
+    bool ok                                 = origin(adjusted, keys);
     if (ok) {
         if (auto id = toP2PId(this->mNetworkID.get())) {
             {
@@ -196,7 +266,8 @@ LL_TYPE_INSTANCE_HOOK(
                 ++hostingSession;
                 gHostingId = *id;
             }
-            logger.info(tr("network.host_started", *id));
+            diag::event("host_started host={} world={} originally_disabled={}", *id, getHostingSession(*id), originallyDisabled);
+            logger.info(tr("network.host_started", *id, originallyDisabled));
         }
     }
     return ok;
@@ -215,6 +286,7 @@ LL_TYPE_INSTANCE_HOOK(
         if (gHostingId == *id) {
             gHostingId = 0;
             announcement.reset();
+            diag::event("host_stopped host={} world={}", *id, hostingSession);
             logger.info(tr("network.host_stopped"));
         }
     }
@@ -235,15 +307,24 @@ LL_TYPE_INSTANCE_HOOK(
     auto host    = toP2PId(primary.mNetherNetId.get());
     auto local   = toP2PId(this->mNetworkID.get());
     if (!host || !local || !router.isJoiningHost(*host)) {
+        if (diag::guestAttempt.load()) {
+            diag::event("guest_connect_passthrough has_host={} has_local={} host={}",
+                        host.has_value(), local.has_value(), host.value_or(0));
+        }
         return origin(primary, backup, std::move(identity));
     }
-    if (!router.bindGuestTransport(*local, *host, this->mTransport.get())) return false;
+    diag::event("guest_connect_enter guest={} host={}", *local, *host);
+    if (!router.bindGuestTransport(*local, *host, this->mTransport.get())) {
+        diag::write("guest_transport_bind_failed");
+        return false;
+    }
 
     // 原版选定传输层后会禁用 Trickle ICE，导致客机创建 PeerConnection 时清空 STUN/TURN 列表。
     Social::GameConnectionInfo connection(primary);
     connection.mDisableTrickleIce = false;
     bool hasIdentityGenerator = static_cast<bool>(identity);
     bool result = origin(connection, backup, std::move(identity));
+    diag::event("guest_connect guest={} host={} started={}", *local, *host, result);
     logger.info(tr("network.connect_result", result, hasIdentityGenerator, primary.mDisableTrickleIce));
     return result;
 }
@@ -288,6 +369,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto host = toP2PId(remote);
     if (host && SignalingRouter::getInstance().isJoiningHost(*host)) {
+        diag::event("guest_open host={}", *host);
         logger.info(tr("network.guest_open", *host));
     }
     origin(std::move(remote), sessionId, data, isLan);
@@ -308,11 +390,72 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     if (id.mType == NetworkIdentifier::Type::NetherNet) {
         auto host = toP2PId(id.mNetherNetId);
-        if (host && SignalingRouter::getInstance().isJoiningHost(*host)) {
+        auto localHost = gHostingId.load();
+        bool joining = host && SignalingRouter::getInstance().isJoiningHost(*host);
+        diag::event("connection_closed local_host={} world={} remote={} joining={} reason={}",
+                    localHost, getHostingSession(localHost), host.value_or(0), joining, static_cast<int>(reason));
+        if (joining) {
             logger.warn(tr("network.guest_closed", *host, static_cast<int>(reason)));
         }
     }
     origin(id, reason, message, body, skipMessage, summary);
+}
+
+// 分别观察会话建立、Login 分派和断开请求；这些事件都不代表另一端已确认。
+LL_TYPE_INSTANCE_HOOK(
+    HostOpenHook,
+    ll::memory::HookPriority::Normal,
+    ServerNetherNetConnector,
+    &ServerNetherNetConnector::$OnSessionOpen,
+    void,
+    NetherNet::NetworkID remote,
+    uint64               sessionId,
+    std::string_view     assertion,
+    bool                 isLan
+) {
+    auto host = gHostingId.load();
+    diag::event("host_open host={} world={} guest={} lan={}", host, getHostingSession(host), toP2PId(remote).value_or(0), isLan);
+    origin(std::move(remote), sessionId, assertion, isLan);
+}
+
+uint64_t diagnosticPeer(NetworkIdentifier const& id) {
+    if (id.mType != NetworkIdentifier::Type::NetherNet) return 0;
+    return toP2PId(id.mNetherNetId).value_or(0);
+}
+
+using LoginHandler = void (ServerNetworkHandler::*)(NetworkIdentifier const&, std::shared_ptr<LoginPacket>);
+LL_TYPE_INSTANCE_HOOK(
+    HostLoginReceivedHook,
+    ll::memory::HookPriority::Normal,
+    ServerNetworkHandler,
+    static_cast<LoginHandler>(&ServerNetworkHandler::$handle),
+    void,
+    NetworkIdentifier const& source,
+    std::shared_ptr<LoginPacket> packet
+) {
+    auto host = gHostingId.load();
+    diag::event("login_received host={} world={} guest={} type={}", host, getHostingSession(host),
+                diagnosticPeer(source), static_cast<int>(source.mType));
+    origin(source, std::move(packet));
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostDisconnectRequestedHook,
+    ll::memory::HookPriority::Normal,
+    ServerNetworkHandler,
+    &ServerNetworkHandler::disconnectClientWithMessage,
+    void,
+    NetworkIdentifier const& id,
+    SubClientId subId,
+    Connection::DisconnectFailReason reason,
+    std::string const& message,
+    std::optional<std::string> filteredMessage
+) {
+    auto host = gHostingId.load();
+    diag::event("disconnect_requested host={} world={} guest={} type={} sub={} reason={}",
+                host, getHostingSession(host), diagnosticPeer(id), static_cast<int>(id.mType),
+                static_cast<int>(subId), static_cast<int>(reason));
+    origin(id, subId, reason, message, std::move(filteredMessage));
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -329,7 +472,10 @@ LL_TYPE_INSTANCE_HOOK(
     std::lock_guard lock(loginMutex);
     auto host = gHostingId.load();
     auto& enabled = this->mAllowList.mIsEnabled;
-    if (!host || source.mType != NetworkIdentifier::Type::NetherNet) return origin(source, packet);
+    if (!host || source.mType != NetworkIdentifier::Type::NetherNet) {
+        diag::event("validate_passthrough host={} guest={} type={}", host, diagnosticPeer(source), static_cast<int>(source.mType));
+        return origin(source, packet);
+    }
 
     auto guest = toP2PId(source.mNetherNetId);
     logger.info(tr("network.host_login", guest.value_or(0)));
@@ -340,7 +486,10 @@ LL_TYPE_INSTANCE_HOOK(
     bool const requireNonce = serverConfig.requireNonce;
     auto const joinBehavior = serverConfig.defaultJoinBehavior;
     bool const checkGrant = allowListEnabled || requireNonce;
-    bool const grantMatched = guest && SignalingRouter::getInstance().admitsGuest(host, *guest, getHostingSession(host));
+    auto const world = getHostingSession(host);
+    bool const grantMatched = guest && SignalingRouter::getInstance().admitsGuest(host, *guest, world);
+    diag::event("validate_begin host={} world={} guest={} matched={} allow_list={} require_nonce={} join_policy={}",
+                host, world, guest.value_or(0), grantMatched, allowListEnabled, requireNonce, static_cast<int>(joinBehavior));
     auto validate = [&] {
         if (!checkGrant || !grantMatched) return origin(source, packet);
 
@@ -359,6 +508,7 @@ LL_TYPE_INSTANCE_HOOK(
         return origin(source, packet);
     };
     auto result = validate();
+    diag::event("validate_end host={} world={} guest={} auth_info={}", host, world, guest.value_or(0), result.has_value());
     logger.info(tr(
         "network.host_login_result",
         guest.value_or(0),
@@ -372,10 +522,80 @@ LL_TYPE_INSTANCE_HOOK(
     return result;
 }
 
-using NetherNetHookRegistrar = ll::memory::HookRegistrar<
-    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook,
-    GuestResponseHook, GuestOpenHook, GuestConnectionClosedHook, HostWorldTickHook,
-    HostAnnouncementHook, HostLoginHook>;
+// 只记录原版处理入口。提交异步任务、进入认证后处理均不等于后续发包成功。
+void traceHostStage(std::string_view stage, NetworkIdentifier const& source) {
+    auto host = gHostingId.load();
+    if (!host || source.mType != NetworkIdentifier::Type::NetherNet) return;
+    diag::event("{} host={} world={} guest={}", stage, host, getHostingSession(host), diagnosticPeer(source));
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostAsyncJoinHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::_processValidatedLoginPacket, void,
+    NetworkIdentifier const& source, std::shared_ptr<LoginPacket> packet,
+    PlayerAuthenticationInfo const& info, std::optional<MessToken> const& token
+) {
+    traceHostStage("join_async_enter", source);
+    origin(source, std::move(packet), info, token);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostAsyncAuthorizedHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::$_onClientAsyncAuthorized, void,
+    NetworkIdentifier const& source, ConnectionRequest const& request,
+    PlayerAuthenticationInfo const& info, std::optional<MessToken> const& token
+) {
+    traceHostStage("join_async_authorized", source);
+    origin(source, request, info, token);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostAuthenticatedHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::_onClientAuthenticated, void,
+    NetworkIdentifier const& source, PlayerAuthenticationInfo const& info
+) {
+    traceHostStage("client_authenticated_enter", source);
+    origin(source, info);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostPacksDownloadedHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::engineDownloadingFinishedResponseHelper, void,
+    NetworkIdentifier const& source, ResourcePackClientResponsePacket const& packet
+) {
+    traceHostStage("packs_download_finished", source);
+    origin(source, packet);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostLevelDataHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    &ServerNetworkHandler::_sendLevelData, void,
+    ServerPlayer& player, NetworkIdentifier const& source
+) {
+    traceHostStage("level_data_enter", source);
+    origin(player, source);
+}
+
+using InitializedHandler = void (ServerNetworkHandler::*)(NetworkIdentifier const&, SetLocalPlayerAsInitializedPacket const&);
+LL_TYPE_INSTANCE_HOOK(
+    HostPlayerInitializedHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+    static_cast<InitializedHandler>(&ServerNetworkHandler::$handle), void,
+    NetworkIdentifier const& source, SetLocalPlayerAsInitializedPacket const& packet
+) {
+    traceHostStage("player_initialized_received", source);
+    origin(source, packet);
+}
+
+using NetherNetHookRegistrar = diag::ObservedRegistrar<
+    BEDLINK_OBSERVE(CreateTransportHook), BEDLINK_OBSERVE(SetSignalingInterfaceHook),
+    BEDLINK_OBSERVE(SetRelayConfigHook), BEDLINK_OBSERVE(ServerHostHook), BEDLINK_OBSERVE(ServerDisconnectHook),
+    BEDLINK_OBSERVE(GuestConnectHook), BEDLINK_OBSERVE(GuestResponseHook), BEDLINK_OBSERVE(GuestOpenHook),
+    BEDLINK_OBSERVE(GuestConnectionClosedHook), BEDLINK_OBSERVE(HostWorldTickHook), BEDLINK_OBSERVE(HostAnnouncementHook),
+    BEDLINK_OBSERVE(HostOpenHook), BEDLINK_OBSERVE(HostLoginReceivedHook),
+    BEDLINK_OBSERVE(HostDisconnectRequestedHook), BEDLINK_OBSERVE(HostLoginHook),
+    BEDLINK_OBSERVE(HostAsyncJoinHook), BEDLINK_OBSERVE(HostAsyncAuthorizedHook),
+    BEDLINK_OBSERVE(HostAuthenticatedHook), BEDLINK_OBSERVE(HostPacksDownloadedHook),
+    BEDLINK_OBSERVE(HostLevelDataHook), BEDLINK_OBSERVE(HostPlayerInitializedHook)>;
 
 } // namespace
 

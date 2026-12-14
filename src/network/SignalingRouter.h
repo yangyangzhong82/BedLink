@@ -25,11 +25,26 @@ class RoutedSignaling;
 
 [[nodiscard]] std::optional<uint64_t> toP2PId(NetherNet::NetworkID const& id);
 
+struct RelayServerStats {
+    size_t total           = 0;
+    size_t stun            = 0;
+    size_t turn            = 0;
+    size_t withCredentials = 0;
+};
+
+[[nodiscard]] RelayServerStats summarizeRelayServers(std::vector<NetherNet::StunRelayServer> const& servers);
+[[nodiscard]] std::vector<NetherNet::StunRelayServer> mergeRelayServers(
+    std::vector<NetherNet::StunRelayServer> const& primary,
+    std::vector<NetherNet::StunRelayServer> const& fallback
+);
+
 struct TransportBinding {
-    TransportPtr                   transport;
-    uint64_t                       localId;
-    std::recursive_mutex           mutex;
-    std::weak_ptr<RoutedSignaling> channel;
+    TransportPtr                                           transport;
+    uint64_t                                               localId;
+    std::recursive_mutex                                   mutex;
+    std::weak_ptr<RoutedSignaling>                         channel;
+    bool                                                   applyingRelay = false;
+    std::optional<std::vector<NetherNet::StunRelayServer>> nativeRelayConfig;
 
     SignalingPtr wrap(SignalingPtr const& native);
 };
@@ -54,6 +69,9 @@ public:
     void reset();
 
     [[nodiscard]] bool hasActiveRoute(uint64_t localId) const;
+    [[nodiscard]] bool shouldKeepBedLinkRelay(uint64_t localId) const;
+    [[nodiscard]] std::optional<std::vector<NetherNet::StunRelayServer>> getBedLinkRelayConfig(uint64_t localId) const;
+    void cacheUnboundNativeRelay(Transport* transport, std::vector<NetherNet::StunRelayServer> const& config);
     [[nodiscard]] bool isBedLinkPeer(uint64_t localId, uint64_t remoteId) const;
     [[nodiscard]] bool isJoiningHost(uint64_t hostId) const;
     bool sendOutbound(uint64_t from, uint64_t to, std::string const& data);
@@ -69,6 +87,7 @@ private:
     std::vector<std::shared_ptr<TransportBinding>> liveBindings();
     void updateFallback(std::shared_ptr<TransportBinding> const& binding);
     void updateRelayConfig(std::shared_ptr<TransportBinding> const& binding);
+    void restoreNativeRelayConfig(std::shared_ptr<TransportBinding> const& binding);
 
     mutable std::shared_mutex                               mRouteMutex;
     uint64_t                                                mPublishedSession = 0;
@@ -81,6 +100,7 @@ private:
     OutboundSink                                            mOutboundSink;
     std::mutex                                              mBindingMutex;
     std::unordered_map<Transport*, std::weak_ptr<TransportBinding>> mBindings;
+    std::unordered_map<Transport*, std::vector<NetherNet::StunRelayServer>> mPendingNativeRelays;
 };
 
 class RoutedSignaling final : public NetherNet::ISignalingInterface {

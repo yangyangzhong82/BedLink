@@ -70,6 +70,7 @@ Minecraft Bedrock 客户端多人联机大厅模组（LeviLamina Client）。无
 - **同机反向代理（推荐）**：保持 `127.0.0.1:8080`，由反向代理将 `wss://你的域名/ws` 转发至 `ws://127.0.0.1:8080/ws`。
 - **客户端直连**：将 `listen` 改为 `0.0.0.0:8080` 并放行 TCP 8080，客户端填写 `ws://服务器IP:8080/ws`。
 - **命令行参数**：`-config <路径>` 指定配置文件；`-listen`、`-stun` 可临时覆盖本次启动配置；`-healthcheck` 探测当前监听地址的 `/healthz` 后退出。
+- **Windows / NAT VPS 内置中继**：无需额外安装 coturn，可指定不连续的 UDP 映射端口。默认关闭，见 [内置 TURN 部署](server/deploy/README.md#embedded-turn)。
 - **服务端运维**：Nginx 反代、健康检查、监控，以及 Docker Compose 与 `coturn` 部署见 [server/deploy/README.md](server/deploy/README.md)。
 
 从源码运行（需 Go 1.24+）：

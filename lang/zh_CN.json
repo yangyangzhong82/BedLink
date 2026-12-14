@@ -162,6 +162,12 @@
     "network.signal_in_no_handler": "信令 {} -> {} 无法投递：传输尚未注册信令事件处理器",
     "network.broadcast_changed": "本地世界 Xbox 广播范围已更新，{} → {}。玩家仍需通过原版联机验证。",
     "network.broadcast_unchanged": "本地世界 Xbox 广播范围保持 {}，多人游戏={}。玩家仍需通过原版联机验证。",
-    "network.host_started": "本地世界开始联机托管，NetherNet ID: {}",
-    "network.host_stopped": "本地世界停止联机托管"
+    "network.host_started": "本地世界开始联机托管，NetherNet ID: {}，Trickle ICE 已启用（原版禁用：{}）",
+    "network.host_stopped": "本地世界停止联机托管",
+    "network.relay_applied": "已为传输 {} 应用中继配置：共 {} 条（STUN {}，TURN {}，含凭据 {}；含原版 {} 条）。",
+    "network.relay_queued": "已缓存 {} 的中继配置（等待传输就绪）：共 {} 条（STUN {}，TURN {}，含凭据 {}）。",
+    "network.relay_blocked": "已拦截原版对传输 {} 的空中继覆盖（共 {} 条，STUN {}，TURN {}，含凭据 {}），保留当前中继配置。",
+    "network.relay_merged": "已合并原版与 BedLink 中继配置（传输 {}）：原版 {} 条（STUN {}，TURN {}，含凭据 {}） -> 生效 {} 条（STUN {}，TURN {}，含凭据 {}）。",
+    "network.relay_native": "原版已更新传输 {} 的中继配置：共 {} 条（STUN {}，TURN {}，含凭据 {}）。",
+    "network.relay_restored": "已为传输 {} 恢复原版中继配置：共 {} 条（STUN {}，TURN {}，含凭据 {}）。"
 }
