@@ -30,7 +30,6 @@ struct TransportBinding {
     uint64_t                       localId;
     std::recursive_mutex           mutex;
     std::weak_ptr<RoutedSignaling> channel;
-    bool                           nativeConfigured = false;
 
     SignalingPtr wrap(SignalingPtr const& native);
 };
@@ -45,14 +44,18 @@ public:
     // localId 是本次房间使用的本地 P2P ID。
     void authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl);
     void revokeGuest(uint64_t localId, uint64_t guestId);
+    void setPublishedSession(uint64_t session);
+    [[nodiscard]] bool admitsGuest(uint64_t localId, uint64_t guestId, uint64_t session) const;
     using BindGuest = std::function<bool(uint64_t)>;
     void setJoinTarget(uint64_t localId, uint64_t hostId, BindGuest bind);
-    bool bindGuestTransport(uint64_t localId, uint64_t hostId);
+    bool bindGuestTransport(uint64_t localId, uint64_t hostId, TransportPtr& transport);
     void clearJoinTarget();
     void clearRoutes();
     void reset();
 
+    [[nodiscard]] bool hasActiveRoute(uint64_t localId) const;
     [[nodiscard]] bool isBedLinkPeer(uint64_t localId, uint64_t remoteId) const;
+    [[nodiscard]] bool isJoiningHost(uint64_t hostId) const;
     bool sendOutbound(uint64_t from, uint64_t to, std::string const& data);
     bool deliver(uint64_t from, uint64_t to, std::string const& data, std::string const& messageId);
 
@@ -68,8 +71,10 @@ private:
     void updateRelayConfig(std::shared_ptr<TransportBinding> const& binding);
 
     mutable std::shared_mutex                               mRouteMutex;
+    uint64_t                                                mPublishedSession = 0;
     std::map<Route, std::chrono::steady_clock::time_point>   mAuthorizedGuests;
     std::optional<Route>                                    mJoinTarget;
+    std::weak_ptr<TransportBinding>                         mJoinTransport;
     BindGuest                                               mBindGuest;
     std::unordered_map<uint64_t, std::vector<NetherNet::StunRelayServer>> mRelayConfigs;
     std::mutex                                              mSinkMutex;

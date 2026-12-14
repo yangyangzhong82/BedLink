@@ -20,6 +20,7 @@
 # Fortran module files
 *.mod
 !/server/go.mod
+!/scripts/check-room/go.mod
 *.smod
 
 # Compiled Static libraries

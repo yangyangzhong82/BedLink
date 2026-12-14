@@ -22,8 +22,11 @@
 #include "mc/client/events/PlayerJoinWorldContext.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/network/GameConnectionInfo.h"
+#include "mc/network/GamePublishSetting.h"
+#include "mc/network/TransportLayer.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelData.h"
@@ -35,6 +38,8 @@
 #include <nlohmann/json.hpp>
 #include <random>
 #include <stdexcept>
+#include <utility>
+#include <Windows.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 
@@ -59,6 +64,33 @@ std::string_view lastErrorKey;
 std::atomic_bool guestExited{false};
 std::atomic<ClientInstance*> guestClient{nullptr};
 
+// 广播更新是异步的，收到客机申请时再读取 Xbox 管理器当前的加入策略。
+std::string_view xboxLobbyJoinability() {
+    enum class Joinability : uint32_t { None, JoinableByFriends, InviteOnly, DisableWhileGameInProgress, Closed };
+    using GetJoinability = Joinability(WINAPI*)();
+    auto module = GetModuleHandleW(L"Microsoft.Xbox.Services.C.Thunks.dll");
+    if (!module) return "Unavailable";
+    auto read = reinterpret_cast<GetJoinability>(GetProcAddress(module, "XblMultiplayerManagerJoinability"));
+    if (!read) return "Unavailable";
+    auto name = magic_enum::enum_name(read());
+    return name.empty() ? "Unknown" : name;
+}
+
+// 只展示 Xbox 当前发布的广播范围，不记录会话内容。
+std::string_view xboxBroadcastSetting() {
+    using ReadProperties = char const*(WINAPI*)();
+    auto module = GetModuleHandleW(L"Microsoft.Xbox.Services.C.Thunks.dll");
+    if (!module) return "Unavailable";
+    auto read = reinterpret_cast<ReadProperties>(GetProcAddress(module, "XblMultiplayerManagerLobbySessionPropertiesJson"));
+    auto json = read ? read() : nullptr;
+    if (!json) return "Unavailable";
+    auto properties = Json::parse(json, nullptr, false);
+    auto setting = properties.find("BroadcastSetting");
+    if (setting == properties.end() || !setting->is_number_integer()) return "Unknown";
+    auto name = magic_enum::enum_name(static_cast<Social::GamePublishSetting>(setting->get<int>()));
+    return name.empty() ? "Unknown" : name;
+}
+
 std::string lobbyPlayerName() {
     if (config.displayName.size() <= 256 && config.displayName.find_first_not_of(" \t\r\n") != std::string::npos) {
         return config.displayName;
@@ -79,9 +111,11 @@ struct WorldJoin {
     void start(ClientInstance& client) const {
         NetherNet::NetworkID address;
         address.emplace<NetherNet::P2P::NetworkID>(NetherNet::P2P::NetworkID{hostId});
+        // 大厅回注的是远程信令。LAN 分支不生成客机身份断言，普通 WebRTC 又不会自动选中 NetherNet。
+        Social::GameConnectionInfo connection(Social::ConnectionType::WebSocketsWebRTCSignaling, address);
+        connection.mTransportType = TransportLayer::NetherWebSockets;
         client.getMinecraftGame_DEPRECATED().joinRemoteServerWithAddress(
-            Social::GameConnectionInfo(Social::ConnectionType::WebSocketsWebRTCJsonRpcSignaling, address),
-            roomName, worldName, NetworkType::External, cancelled, PlayerJoinWorldContext{}
+            std::move(connection), roomName, worldName, NetworkType::External, cancelled, PlayerJoinWorldContext{}
         );
     }
 };
@@ -157,7 +191,13 @@ struct Lobby {
     Clock::time_point                              requestDeadline{};
     static inline std::random_device               random;
 
+    void setPublished(bool published) {
+        router.setPublishedSession(published ? publication->session : 0);
+        network::setPublicBroadcast(publication->session, published);
+    }
+
     void clearRoom() {
+        if (host && publication) setPublished(false);
         guestClient = nullptr;
         worldJoin.reset();
         if (joinCancelled) {
@@ -391,6 +431,7 @@ struct Lobby {
             }
         } else if (type == "room.created" && req == "create" && pending == req) {
             enterRoom(p.at("roomId").get<std::string>(), true);
+            setPublished(true);
             if (!publication->lastRoom.empty() && publication->lastRoom != room) {
                 publishNotice = tr("lobby.republished", room);
                 logger.info("{}", publishNotice);
@@ -422,13 +463,17 @@ struct Lobby {
                 syncError = {};
             } else if (type == "room.guest_bound" && !host) {
                 localId = p.at("guestNetherNetId").get<uint64_t>();
+                logger.info(tr("lobby.bind_confirmed", localId));
             } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
                 router.applyRelayConfig(localId, relayServers(p));
                 router.authorizeGuest(localId, guest, ttl);
+                logger.info(tr("lobby.peer_authorized", guest, ttl.count(), xboxLobbyJoinability(), xboxBroadcastSetting()));
             } else if (type == "room.peer_left" && host) {
-                router.revokeGuest(localId, p.at("guestNetherNetId").get<uint64_t>());
+                auto guest = p.at("guestNetherNetId").get<uint64_t>();
+                router.revokeGuest(localId, guest);
+                logger.info(tr("lobby.peer_left", guest));
             } else if (type == "signal.deliver" && p.at("to") == localId) {
                 router.deliver(
                     p.at("from").get<uint64_t>(),
@@ -646,7 +691,33 @@ LL_TYPE_INSTANCE_HOOK(
     return updated;
 }
 
-using LobbyUpdateHookRegistrar = ll::memory::HookRegistrar<LobbyUpdateHook>;
+LL_TYPE_INSTANCE_HOOK(
+    GuestJoinDisconnectHook,
+    ll::memory::HookPriority::Normal,
+    ClientNetworkHandler,
+    &ClientNetworkHandler::$onDisconnect,
+    void,
+    NetworkIdentifier const&         source,
+    Connection::DisconnectFailReason reason,
+    Connection::DisconnectionStage   stage,
+    std::string const&               message,
+    std::string const&               body,
+    bool                             skipMessage,
+    std::string const&               telemetry
+) {
+    using Reason = Connection::DisconnectFailReason;
+    bool denied = reason == Reason::NotAllowed || reason == Reason::SessionAccessDenied
+               || reason == Reason::NetherNetIdentityNotAllowed;
+    bool joining = guestClient.load() == &this->mClient;
+    if ((joining && (denied || !this->mIsLoggedIn))
+        || (denied && source.mType == NetworkIdentifier::Type::NetherNet)) {
+        auto key = denied && joining ? "lobby.join_access_denied" : "lobby.join_disconnected";
+        logger.warn(tr(key, static_cast<int>(reason), magic_enum::enum_name(stage)));
+    }
+    origin(source, reason, stage, message, body, skipMessage, telemetry);
+}
+
+using LobbyUpdateHookRegistrar = ll::memory::HookRegistrar<LobbyUpdateHook, GuestJoinDisconnectHook>;
 
 std::string_view roomCreationBlockedKey(Lobby const* lobby, uint64_t& session) {
     if (!lobby || !lobby->ready) return "lobby.offline";
@@ -717,6 +788,7 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) t
         );
         s.requestedRoom = arg;
     } else {
+        if (s.host && s.publication) s.setPublished(false);
         s.publication.reset();
         s.send(
             s.host ? "room.close" : "room.leave",
@@ -892,7 +964,7 @@ void enableLobby() {
     auto guestEnded = [](auto& event) {
         // 退出时实例可能正在析构，只比对发起入房的客户端地址。
         if (auto* joiningClient = guestClient.load(); joiningClient && joiningClient == &event.self()) {
-            guestExited = true;
+            if (!guestExited.exchange(true)) logger.info(tr("lobby.guest_exit"));
         }
     };
     cancelJoinListener = bus.emplaceListener<ll::event::ClientCancelJoinLevelEvent>(guestEnded);

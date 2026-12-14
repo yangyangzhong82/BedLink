@@ -3,6 +3,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - 'src/**'
+      - 'server/**'
       - 'xmake.lua'
       - '.github/workflows/build.yml'
   push:
@@ -10,6 +11,7 @@ on:
       - main
     paths:
       - 'src/**'
+      - 'server/**'
       - 'xmake.lua'
       - '.github/workflows/build.yml'
   workflow_dispatch:
@@ -29,6 +31,11 @@ jobs:
           - client
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
 
       - uses: xmake-io/github-action-setup-xmake@v1
         # with:

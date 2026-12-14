@@ -5,14 +5,19 @@
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
+#include "ll/api/thread/ServerThreadExecutor.h"
 
+#include "mc/deps/core/threading/IAsyncResult.h"
 #include "mc/deps/nether_net/SimpleNetworkInterfaceImpl.h"
 #include "mc/network/ClientNetherNetConnector.h"
 #include "mc/network/ConnectionDefinition.h"
 #include "mc/network/GameConnectionInfo.h"
+#include "mc/network/GamePublishSetting.h"
 #include "mc/network/NetherNetTransportFactory.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/NetworkIdentifier.h"
+#include "mc/network/NetworkSystem.h"
+#include "mc/server/AllowList.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelData.h"
@@ -35,6 +40,50 @@ std::mutex announcementMutex;
 uint64_t hostingSession = 0;
 int hostingPlayerLimit = 0;
 std::optional<WorldAnnouncement> announcement;
+std::optional<bool> pendingBroadcast;
+
+void applyPendingBroadcast(ServerNetworkHandler& handler) {
+    using Mode = Social::GamePublishSetting;
+    struct BroadcastState {
+        uint64_t session;
+        Bedrock::NonOwnerPointer<ILevel> level;
+        Mode original;
+    };
+    static std::optional<BroadcastState> saved;
+    auto const& current = handler.mLevel.get();
+    auto* level = current.get();
+    if (!level) return;
+
+    uint64_t session;
+    bool published;
+    {
+        std::lock_guard lock(announcementMutex);
+        if (!pendingBroadcast) return;
+        session = hostingSession;
+        published = *pendingBroadcast;
+        pendingBroadcast.reset();
+    }
+    auto before = level->getXBLBroadcastMode();
+    auto target = Mode::Public;
+    if (published) {
+        if (!level->isMultiplayerGame() || before == Mode::NoMultiPlay || before == Mode::Public) {
+            logger.info(tr("network.broadcast_unchanged", magic_enum::enum_name(before), level->isMultiplayerGame()));
+            return;
+        }
+        saved = BroadcastState{session, current, before};
+    } else {
+        if (!saved || saved->session != session) return;
+        auto previous = std::exchange(saved, std::nullopt);
+        // 只还原同一世界，保留房主在发布期间手动更改的范围。
+        if (previous->level.get() != level || before != Mode::Public) return;
+        target = previous->original;
+    }
+    // 只改当前广播模式，不写入存档的 BroadcastIntent，也不改变玩家认证规则。
+    level->setXBLBroadcastMode(target);
+    handler.updateServerAnnouncement();
+    logger.info(tr("network.broadcast_changed", magic_enum::enum_name(before),
+                   magic_enum::enum_name(level->getXBLBroadcastMode())));
+}
 
 void sampleWorld(uint64_t id, ILevel& level, ServerNetworkHandler* handler) {
     std::string world = level.getLevelData().mLevelName.get();
@@ -73,6 +122,7 @@ LL_TYPE_INSTANCE_HOOK(
     auto now = Clock::now();
     if (now < nextSample) return;
     nextSample = now + std::chrono::seconds(1);
+    applyPendingBroadcast(*this);
     refreshWorldAnnouncement();
 }
 
@@ -142,6 +192,7 @@ LL_TYPE_INSTANCE_HOOK(
                 std::lock_guard lock(announcementMutex);
                 announcement.reset();
                 hostingPlayerLimit = definition.maxNumPlayers;
+                pendingBroadcast.reset();
                 ++hostingSession;
                 gHostingId = *id;
             }
@@ -180,15 +231,151 @@ LL_TYPE_INSTANCE_HOOK(
     Social::GameConnectionInfo const& backup,
     std::shared_ptr<NetherNet::IIdentityAssertionGenerator> identity
 ) {
-    auto host  = toP2PId(primary.mNetherNetId.get());
-    auto local = toP2PId(this->mNetworkID.get());
-    if (host && local && !SignalingRouter::getInstance().bindGuestTransport(*local, *host)) return false;
-    return origin(primary, backup, std::move(identity));
+    auto& router = SignalingRouter::getInstance();
+    auto host    = toP2PId(primary.mNetherNetId.get());
+    auto local   = toP2PId(this->mNetworkID.get());
+    if (!host || !local || !router.isJoiningHost(*host)) {
+        return origin(primary, backup, std::move(identity));
+    }
+    if (!router.bindGuestTransport(*local, *host, this->mTransport.get())) return false;
+
+    // 原版选定传输层后会禁用 Trickle ICE，导致客机创建 PeerConnection 时清空 STUN/TURN 列表。
+    Social::GameConnectionInfo connection(primary);
+    connection.mDisableTrickleIce = false;
+    bool hasIdentityGenerator = static_cast<bool>(identity);
+    bool result = origin(connection, backup, std::move(identity));
+    logger.info(tr("network.connect_result", result, hasIdentityGenerator, primary.mDisableTrickleIce));
+    return result;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GuestResponseHook,
+    ll::memory::HookPriority::Normal,
+    ClientNetherNetConnector,
+    &ClientNetherNetConnector::$OnSessionResponse,
+    Bedrock::Threading::Async<bool>,
+    NetherNet::NetworkID remote,
+    uint64               sessionId,
+    std::string_view     assertion,
+    std::string_view     fingerprintJson,
+    bool                 isLan
+) {
+    auto host = toP2PId(remote);
+    auto response = origin(std::move(remote), sessionId, assertion, fingerprintJson, isLan);
+    if (host && SignalingRouter::getInstance().isJoiningHost(*host)) {
+        // 不等待异步校验，也不占用游戏的完成回调。
+        auto const& result = response.mResult;
+        auto status = result ? result->getStatus() : Bedrock::Threading::AsyncStatus::Error;
+        if (status == Bedrock::Threading::AsyncStatus::Completed) {
+            logger.info(tr("network.guest_response", *host, result->getResult()));
+        } else {
+            logger.info(tr("network.guest_response_status", *host, magic_enum::enum_name(status)));
+        }
+    }
+    return response;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GuestOpenHook,
+    ll::memory::HookPriority::Normal,
+    ClientNetherNetConnector,
+    &ClientNetherNetConnector::$OnSessionOpen,
+    void,
+    NetherNet::NetworkID remote,
+    uint64               sessionId,
+    std::string_view     data,
+    bool                 isLan
+) {
+    auto host = toP2PId(remote);
+    if (host && SignalingRouter::getInstance().isJoiningHost(*host)) {
+        logger.info(tr("network.guest_open", *host));
+    }
+    origin(std::move(remote), sessionId, data, isLan);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GuestConnectionClosedHook,
+    ll::memory::HookPriority::Normal,
+    NetworkSystem,
+    &NetworkSystem::$onConnectionClosed,
+    void,
+    NetworkIdentifier const&         id,
+    Connection::DisconnectFailReason reason,
+    std::string const&               message,
+    std::string const&               body,
+    bool                             skipMessage,
+    ::Json::Value const&             summary
+) {
+    if (id.mType == NetworkIdentifier::Type::NetherNet) {
+        auto host = toP2PId(id.mNetherNetId);
+        if (host && SignalingRouter::getInstance().isJoiningHost(*host)) {
+            logger.warn(tr("network.guest_closed", *host, static_cast<int>(reason)));
+        }
+    }
+    origin(id, reason, message, body, skipMessage, summary);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    HostLoginHook,
+    ll::memory::HookPriority::Normal,
+    ServerNetworkHandler,
+    &ServerNetworkHandler::$_validateLoginPacket,
+    std::optional<PlayerAuthenticationInfo>,
+    NetworkIdentifier const& source,
+    LoginPacket const&       packet
+) {
+    // 同一世界的登录共享 AllowList 与 requireNonce，串行处理，避免其他登录读到临时设置。
+    static std::mutex loginMutex;
+    std::lock_guard lock(loginMutex);
+    auto host = gHostingId.load();
+    auto& enabled = this->mAllowList.mIsEnabled;
+    if (!host || source.mType != NetworkIdentifier::Type::NetherNet) return origin(source, packet);
+
+    auto guest = toP2PId(source.mNetherNetId);
+    logger.info(tr("network.host_login", guest.value_or(0)));
+
+    // 对当前发布的世界单独核对一次授权，即使本次登录直接交给游戏处理也能看到结果。
+    auto&      serverConfig = this->mNetworkServerConfig.get();
+    bool const allowListEnabled = enabled;
+    bool const requireNonce = serverConfig.requireNonce;
+    auto const joinBehavior = serverConfig.defaultJoinBehavior;
+    bool const checkGrant = allowListEnabled || requireNonce;
+    bool const grantMatched = guest && SignalingRouter::getInstance().admitsGuest(host, *guest, getHostingSession(host));
+    auto validate = [&] {
+        if (!checkGrant || !grantMatched) return origin(source, packet);
+
+        struct RestoreLoginPolicy {
+            bool& allowListEnabled;
+            bool& requireNonce;
+            bool  prevAllowList;
+            bool  prevRequireNonce;
+            ~RestoreLoginPolicy() {
+                allowListEnabled = prevAllowList;
+                requireNonce     = prevRequireNonce;
+            }
+        } restore{enabled, serverConfig.requireNonce, allowListEnabled, requireNonce};
+        enabled                   = false;
+        serverConfig.requireNonce = false;
+        return origin(source, packet);
+    };
+    auto result = validate();
+    logger.info(tr(
+        "network.host_login_result",
+        guest.value_or(0),
+        tr(grantMatched ? "network.grant_matched" : "network.grant_unmatched"),
+        checkGrant,
+        allowListEnabled,
+        requireNonce,
+        magic_enum::enum_name(joinBehavior),
+        result.has_value()
+    ));
+    return result;
 }
 
 using NetherNetHookRegistrar = ll::memory::HookRegistrar<
-    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook, HostWorldTickHook,
-    HostAnnouncementHook>;
+    CreateTransportHook, SetSignalingInterfaceHook, ServerHostHook, ServerDisconnectHook, GuestConnectHook,
+    GuestResponseHook, GuestOpenHook, GuestConnectionClosedHook, HostWorldTickHook,
+    HostAnnouncementHook, HostLoginHook>;
 
 } // namespace
 
@@ -203,6 +390,18 @@ void disableNetherNetHooks() {
     gHostingId = 0;
     std::lock_guard lock(announcementMutex);
     announcement.reset();
+}
+
+void setPublicBroadcast(uint64_t session, bool published) {
+    {
+        std::lock_guard lock(announcementMutex);
+        if (session != hostingSession) return;
+        pendingBroadcast = published;
+    }
+    // 设置页可能暂停世界更新。服务端调度和 onTick 中先拿到处理器的一方负责应用。
+    ll::thread::ServerThreadExecutor::getDefault().execute([] {
+        if (auto handler = ll::service::getServerNetworkHandler()) applyPendingBroadcast(*handler);
+    });
 }
 
 void refreshWorldAnnouncement() {

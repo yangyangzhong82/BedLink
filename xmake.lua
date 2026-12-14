@@ -25,7 +25,28 @@ option("target_type")
     set_values("server", "client")
 option_end()
 
+target("bedlink-server")
+    set_kind("phony")
+    set_default(false)
+    on_build(function ()
+        import("lib.detect.find_tool")
+        local project_dir = os.projectdir()
+        local local_go = path.join(project_dir, "build", "bedlink-go", "go", "bin", "go.exe")
+        local go = find_tool("go")
+        local go_program = go and go.program or (os.isfile(local_go) and local_go)
+        assert(go_program, "Go 1.24 or newer is required to build bedlink-server")
+        local bin_dir = path.join(project_dir, "bin")
+        local output = path.join(bin_dir, "bedlink-server.exe")
+        os.mkdir(bin_dir)
+        print("Building " .. output)
+        os.vrunv(go_program, {"build", "-o", output, "./cmd/bedlink-server"}, {
+            curdir = path.join(project_dir, "server"),
+            envs = {CGO_ENABLED = "0", GOOS = "windows", GOARCH = "amd64"}
+        })
+    end)
+
 target("BedLink")
+    add_deps("bedlink-server")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker")
     if is_plat("windows") then

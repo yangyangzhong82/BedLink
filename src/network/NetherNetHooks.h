@@ -15,6 +15,8 @@ void disableNetherNetHooks();
 // 同一个网络 ID 也可能被不同的世界复用。非当前托管返回 0。
 [[nodiscard]] uint64_t getHostingSession(uint64_t hostId);
 [[nodiscard]] int getHostingPlayerLimit(uint64_t hostId);
+// 仅在大厅发布期间调整本地世界的运行时广播范围。
+void setPublicBroadcast(uint64_t session, bool published);
 
 struct WorldAnnouncement {
     std::string name, mode;

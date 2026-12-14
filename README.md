@@ -81,12 +81,50 @@ go run ./cmd/bedlink-server -config bedlink-server.json
 
 ## 构建与自检
 
-**构建客户端模组**（产物输出至 `bin/BedLink/`）：
+**构建客户端模组和大厅中心服**（需 Go 1.24+，可通过 `PATH` 或 `build/bedlink-go/go/bin/go.exe` 提供）：
+
+构建产物为 `bin/BedLink/` 下的客户端模组和 `bin/bedlink-server.exe`（Windows x64）。
 
 ```powershell
 xmake f -a x64 -m release -p windows --toolchain=clang-cl --target_type=client -y
 xmake -y
 ```
+
+**单人测试已发布的房间**（无需第二台电脑，邀请模式需要另一个账号）
+
+在游戏里发布房间并保持世界运行，在仓库根目录执行 `.\scripts\check-room.ps1`。测试工具首次构建需要 Go 1.25+，之后可直接双击 `bin/check-room.exe`。首次输入和游戏相同的大厅地址，工具会自动生成 `bin/check-room.json`，以后直接按序号选房。修改文件中的 `url` 可更换默认大厅，已有配置时 `-url` 只覆盖本次运行。
+
+```json
+{
+  "url": "ws://127.0.0.1:8080/ws"
+}
+```
+
+| 选房后输入 | 命令行参数 | 通过条件 |
+| :--- | :--- | :--- |
+| 直接回车 | 默认 | 匿名客机收到 `NetworkSettings`。如果房主返回错误 37，请用 `y` 测试 |
+| `y` | `-login` | 用微软账号完成 NetherNet 身份校验，收到 `NetworkSettings` 后停止 |
+| `j` | `-join` | 模拟玩家登录，收到 `PlayerSpawn` 并发送初始化确认后退出 |
+| `a` | `-activity` | 通过房主对当前账号可见的 Xbox 游戏活动申请进房，无需发送邀请，通过条件与 `j` 相同 |
+| `i` | `-invite` | 确认房主的 Xbox 邀请并加入多人会话，再通过 BedLink 模拟进房，通过条件与 `j` 相同 |
+
+```powershell
+.\bin\check-room.exe -url ws://127.0.0.1:8080/ws -room 你的房间ID -join
+```
+
+`j`、`a` 和 `i` 使用 Gophertunnel v1.63.0，支持基岩版 1.26.60、协议 2225。工具会发送 `Login`，参与资源包协商并请求区块，建连和进房合计最多等待 90 秒。日志中的 `→` 表示客机发包，`←` 表示房主回包。**同账号登录可能被拒绝或导致原玩家掉线**，建议在测试存档中运行。
+
+**免邀请活动测试**：输入 `a` 或使用 `-activity`。默认按房主的大厅显示名查找。若房主使用昵称，可运行 `.\bin\check-room.exe -activity -gamertag 房主的完整Xbox玩家代号`。工具核对房主、世界、协议和 NetherNet ID 后，通过 Xbox 申请加入该世界并等待游戏确认。Xbox 活动不可见、加入受限或游戏未确认时会停止，不自动切换到 `j`。这项测试不会更改好友关系或发送邀请。
+
+**邀请对照测试**：选房后输入 `i`，或运行 `.\bin\check-room.exe -room 你的房间ID -invite`。用与房主不同的测试账号登录，核对房主的 Xbox 玩家代号（大厅昵称不同时手动输入）。提示等待后，请房主从当前游戏向显示的测试账号发送一次真实邀请，收到后在工具中输入 `y` 确认。此模式不代发邀请，不要求粘贴邀请链接或授权信息。
+
+工具只等待指定房主最近的 Minecraft 邀请（最多 2 分钟）。加入 Xbox 会话后最多等待 30 秒，确认房主、世界和协议，再核对大厅返回的房主 NetherNet ID。未收到邀请、会话加入失败或房间不匹配都会停止，不自动改用 `j`。测试结束时工具退出已加入的会话和房间。
+
+`y`、`j`、`a` 和 `i` 共用一次微软授权。Windows 下首次登录后，工具用当前用户的 DPAPI 加密保存登录令牌，之后自动复用或刷新，不保存密码。需要换号时，删除 `%LOCALAPPDATA%\BedLink\check-room\login.dat` 后重新登录。匿名握手不读取登录凭据。
+
+联机身份会经大厅发给房主。仅在可信大厅测试自己的房间，远程连接建议使用 `wss://`。请勿分享授权码或凭据文件。
+
+测试客机 `BedLinkCheck` 会短暂占用一个名额，结束后自动退房。大厅配置了 TURN 时，追加 `-relay` 可强制客机走中继。同机测试无法覆盖异地网络环境。
 
 **服务端联调自检**（在仓库根目录执行）：
 

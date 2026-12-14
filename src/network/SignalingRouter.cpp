@@ -8,6 +8,7 @@
 #include "mc/deps/nether_net/signaling/MessageReceived.h"
 
 #include <algorithm>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -18,6 +19,16 @@ NetherNet::NetworkID::NetworkID() = default;
 NetherNet::SignalingEvents::MessageReceived::MessageReceived() = default;
 
 namespace bedlink::network {
+
+namespace {
+std::string_view signalKind(std::string_view data) {
+    if (data.starts_with("CONNECTREQUEST ")) return "CONNECTREQUEST";
+    if (data.starts_with("CONNECTRESPONSE ")) return "CONNECTRESPONSE";
+    if (data.starts_with("CANDIDATEADD ")) return "CANDIDATEADD";
+    if (data.starts_with("CONNECTERROR ")) return "CONNECTERROR";
+    return "?";
+}
+} // namespace
 
 std::optional<uint64_t> toP2PId(NetherNet::NetworkID const& id) {
     if (auto const* p2p = std::get_if<NetherNet::P2P::NetworkID>(&id)) {
@@ -66,13 +77,13 @@ bool RoutedSignaling::dispatch(uint64_t from, std::string const& data, std::stri
 }
 
 SignalingPtr TransportBinding::wrap(SignalingPtr const& native) {
-    // updateFallback 已登记自己的通道；原版传来的空指针则原样清空。
+    // updateFallback 已登记自己的通道，不再套一层路由。
     if (native && native == channel.lock()) {
         return native;
     }
-    nativeConfigured = true;
-    channel.reset();
-    if (!native) {
+    // 原版可能在建连时清空信令接口，已授权的房间仍需要收发首轮信令。
+    if (!native && !SignalingRouter::getInstance().hasActiveRoute(localId)) {
+        channel.reset();
         return {};
     }
     auto wrapped = std::make_shared<RoutedSignaling>(localId, native);
@@ -113,6 +124,18 @@ void SignalingRouter::updateRelayConfig(std::shared_ptr<TransportBinding> const&
     binding->transport->SetRelayConfig(servers);
 }
 
+void SignalingRouter::setPublishedSession(uint64_t session) {
+    std::unique_lock lock(mRouteMutex);
+    mPublishedSession = session;
+}
+
+bool SignalingRouter::admitsGuest(uint64_t localId, uint64_t guestId, uint64_t session) const {
+    std::shared_lock lock(mRouteMutex);
+    if (!session || session != mPublishedSession) return false;
+    auto it = mAuthorizedGuests.find({localId, guestId});
+    return it != mAuthorizedGuests.end() && it->second > std::chrono::steady_clock::now();
+}
+
 void SignalingRouter::authorizeGuest(uint64_t localId, uint64_t guestId, std::chrono::seconds ttl) {
     {
         std::unique_lock lock(mRouteMutex);
@@ -130,23 +153,26 @@ void SignalingRouter::revokeGuest(uint64_t localId, uint64_t guestId) {
 }
 
 void SignalingRouter::setJoinTarget(uint64_t localId, uint64_t hostId, BindGuest bind) {
-    std::optional<Route> previous;
+    std::shared_ptr<TransportBinding> previous;
     {
         std::unique_lock lock(mRouteMutex);
-        previous = std::exchange(mJoinTarget, Route{localId, hostId});
+        previous = mJoinTransport.lock();
+        mJoinTransport.reset();
+        mJoinTarget = Route{localId, hostId};
         mBindGuest = std::move(bind);
     }
-    if (previous && previous->first != localId) {
-        updateFallback(findLocalTransport(previous->first));
-    }
-    updateFallback(findLocalTransport(localId));
+    if (previous && previous->localId != localId) updateFallback(previous);
 }
 
-bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId) {
+bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId, TransportPtr& transport) {
     uint64_t previous;
     {
         std::unique_lock lock(mRouteMutex);
         if (!mJoinTarget || mJoinTarget->second != hostId) return true;
+        if (!transport) {
+            logger.warn(tr("network.guest_no_transport", localId));
+            return false;
+        }
         previous = mJoinTarget->first;
         // 同一 WebSocket 上，先排队更新授权，再允许原版发出首条信令。
         if (previous != localId && !mBindGuest(localId)) return false;
@@ -162,29 +188,45 @@ bool SignalingRouter::bindGuestTransport(uint64_t localId, uint64_t hostId) {
         mJoinTarget->first = localId;
     }
     if (previous != localId) updateFallback(findLocalTransport(previous));
-    updateRelayConfig(findLocalTransport(localId));
-    updateFallback(findLocalTransport(localId));
+    auto binding = findTransport(transport.get());
+    if (binding) {
+        updateRelayConfig(binding);
+        updateFallback(binding);
+    } else {
+        // 客机传输可能在工厂 Hook 启用前就已创建，补登记并保留原版释放器。
+        transport = trackTransport(std::move(transport), localId);
+        binding = findTransport(transport.get());
+    }
+    {
+        std::unique_lock lock(mRouteMutex);
+        if (mJoinTarget != Route{localId, hostId}) return false;
+        // 同一 P2P ID 可能有多个传输，只有发起 connect 的实例持有本次 WebRTC 会话。
+        mJoinTransport = binding;
+    }
+    logger.info(tr("network.guest_transport_ready", localId, hostId, previous));
     return true;
 }
 
 void SignalingRouter::clearJoinTarget() {
-    std::optional<Route> previous;
+    std::shared_ptr<TransportBinding> previous;
     {
         std::unique_lock lock(mRouteMutex);
-        previous = std::exchange(mJoinTarget, std::nullopt);
+        previous = mJoinTransport.lock();
+        mJoinTransport.reset();
+        if (mJoinTarget) mRelayConfigs.erase(mJoinTarget->first);
+        mJoinTarget.reset();
         mBindGuest = {};
-        if (previous) mRelayConfigs.erase(previous->first);
     }
-    if (previous) {
-        updateFallback(findLocalTransport(previous->first));
-    }
+    updateFallback(previous);
 }
 
 void SignalingRouter::clearRoutes() {
     {
         std::unique_lock lock(mRouteMutex);
+        mPublishedSession = 0;
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
+        mJoinTransport.reset();
         mBindGuest = {};
         mRelayConfigs.clear();
     }
@@ -200,6 +242,11 @@ bool SignalingRouter::isBedLinkPeer(uint64_t localId, uint64_t remoteId) const {
     return mJoinTarget == route || (it != mAuthorizedGuests.end() && it->second > std::chrono::steady_clock::now());
 }
 
+bool SignalingRouter::isJoiningHost(uint64_t hostId) const {
+    std::shared_lock lock(mRouteMutex);
+    return mJoinTarget && mJoinTarget->second == hostId;
+}
+
 bool SignalingRouter::sendOutbound(uint64_t from, uint64_t to, std::string const& data) {
     OutboundSink sink;
     {
@@ -210,15 +257,23 @@ bool SignalingRouter::sendOutbound(uint64_t from, uint64_t to, std::string const
         logger.warn(tr("network.signal_out_failed", from, to));
         return false;
     }
-    logger.debug(tr("network.signal_out", from, to, data.size()));
+    logger.info(tr("network.signal_out", from, to, data.size(), signalKind(data)));
     return true;
 }
 
 bool SignalingRouter::deliver(uint64_t from, uint64_t to, std::string const& data, std::string const& messageId) {
-    if (!isBedLinkPeer(to, from)) {
-        return false;
+    std::shared_ptr<TransportBinding> binding;
+    {
+        std::shared_lock lock(mRouteMutex);
+        if (mJoinTarget == Route{to, from}) {
+            binding = mJoinTransport.lock();
+        } else {
+            auto it = mAuthorizedGuests.find({to, from});
+            if (it == mAuthorizedGuests.end() || it->second <= std::chrono::steady_clock::now()) return false;
+            lock.unlock();
+            binding = findLocalTransport(to);
+        }
     }
-    auto binding = findLocalTransport(to);
     if (!binding) {
         logger.warn(tr("network.signal_in_no_transport", to));
         return false;
@@ -230,7 +285,7 @@ bool SignalingRouter::deliver(uint64_t from, uint64_t to, std::string const& dat
         logger.warn(tr("network.signal_in_no_handler", from, to));
         return false;
     }
-    logger.debug(tr("network.signal_in", from, to, data.size()));
+    logger.info(tr("network.signal_in", from, to, data.size(), signalKind(data)));
     return true;
 }
 
@@ -299,31 +354,29 @@ std::optional<uint64_t> SignalingRouter::uniqueLocalId() {
     return id;
 }
 
+bool SignalingRouter::hasActiveRoute(uint64_t localId) const {
+    std::shared_lock routes(mRouteMutex);
+    auto now = std::chrono::steady_clock::now();
+    return (mJoinTarget && mJoinTarget->first == localId)
+        || std::ranges::any_of(mAuthorizedGuests, [&](auto const& guest) {
+               return guest.first.first == localId && guest.second > now;
+           });
+}
+
 void SignalingRouter::updateFallback(std::shared_ptr<TransportBinding> const& binding) {
     if (!binding) {
         return;
     }
     std::lock_guard lock(binding->mutex);
-    if (binding->nativeConfigured) {
-        return;
-    }
-    bool active;
-    {
-        std::shared_lock routes(mRouteMutex);
-        auto now = std::chrono::steady_clock::now();
-        active = (mJoinTarget && mJoinTarget->first == binding->localId)
-              || std::ranges::any_of(mAuthorizedGuests, [&](auto const& guest) {
-                     return guest.first.first == binding->localId && guest.second > now;
-                 });
-    }
     auto current = binding->channel.lock();
+    if (current && current->native()) return;
+    bool active = hasActiveRoute(binding->localId);
     if (active && !current) {
         auto fallback = std::make_shared<RoutedSignaling>(binding->localId, nullptr);
         binding->channel = fallback;
         binding->transport->SetSignalingInterface(fallback);
     } else if (!active && current) {
         binding->transport->SetSignalingInterface(nullptr);
-        binding->nativeConfigured = false;
         binding->channel.reset();
     }
 }
@@ -334,6 +387,7 @@ void SignalingRouter::reset() {
         std::unique_lock lock(mRouteMutex);
         mAuthorizedGuests.clear();
         mJoinTarget.reset();
+        mJoinTransport.reset();
         mBindGuest = {};
         mRelayConfigs.clear();
     }
