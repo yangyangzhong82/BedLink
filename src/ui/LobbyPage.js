@@ -92,7 +92,7 @@ const bedlinkPage = (() => {
         });
     }
 
-    const strategies = ["auto", "preferDirect", "preferRelay", "relayOnly"];
+    const strategies = ["auto", "preferDirect", "directOnly", "preferRelay", "relayOnly"];
     function Panel({ close, react, settingsOnly = false }) {
         const t = react;
         const h = t.createElement;

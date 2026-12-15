@@ -63,6 +63,7 @@
     "page.strategy": "连接策略（下次建房或加入时生效）",
     "page.strategy_auto": "自动",
     "page.strategy_preferDirect": "优先直连",
+    "page.strategy_directOnly": "仅直连（失败不走中继）",
     "page.strategy_preferRelay": "优先中继",
     "page.strategy_relayOnly": "仅中继（诊断）",
     "lobby.turn_required": "仅中继模式需要大厅提供 TURN。请切换连接策略或联系管理员。",

@@ -63,6 +63,7 @@
     "page.strategy": "Connection strategy (next room or join)",
     "page.strategy_auto": "Automatic",
     "page.strategy_preferDirect": "Prefer direct",
+    "page.strategy_directOnly": "Direct only (no relay fallback)",
     "page.strategy_preferRelay": "Prefer relay",
     "page.strategy_relayOnly": "Relay only (diagnostic)",
     "lobby.turn_required": "Relay only requires TURN from the lobby. Change strategy or contact the administrator.",

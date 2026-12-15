@@ -358,11 +358,12 @@ struct Lobby {
         pending.clear();
         requestedRoom.clear();
         router.setOutboundSink([weak = std::weak_ptr(socket), id = room, relayOnly = strategy == ConnectionStrategy::RelayOnly,
-                                asHost, local = localId](uint64_t from, uint64_t to, std::string const& data) {
+                                directOnly = strategy == ConnectionStrategy::DirectOnly, asHost, local = localId](uint64_t from, uint64_t to, std::string const& data) {
             static std::atomic<uint64_t> sequence{0};
             auto                         ws = weak.lock();
             if (!ws || (asHost && from != local) || data.empty() || data.size() > 65536) return false;
             std::string signal = data;
+            if (directOnly && !keepDirectCandidates(signal)) return true;
             if (relayOnly && !keepRelayCandidates(signal)) return true;
             return ws->send(frame(
                 "signal.send",
@@ -388,6 +389,7 @@ struct Lobby {
     }
 
     void receiveSignal(uint64_t peer, std::string data, std::string const& messageId) {
+        if (strategy == ConnectionStrategy::DirectOnly && !keepDirectCandidates(data)) return;
         if (strategy == ConnectionStrategy::RelayOnly && !keepRelayCandidates(data)) return;
         if (data.starts_with("CONNECTREQUEST ") || data.starts_with("CONNECTRESPONSE ")) {
             candidateWindows.erase(peer);
