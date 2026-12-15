@@ -55,6 +55,8 @@ std::string loadScript(std::string const& path) {
           "settings",
           "back",
           "empty",
+          "public_rooms",
+          "empty_hint",
           "join",
           "leave",
           "on",

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
 
 	"bedlink/server/internal/turn"
 )
@@ -20,7 +22,16 @@ type config struct {
 	EmbeddedTURN   *turn.EmbeddedConfig `json:"embeddedTurn,omitempty"`
 }
 
-func loadConfig(path string) (config, error) {
+func embeddedTemplate() *turn.EmbeddedConfig {
+	return &turn.EmbeddedConfig{
+		ListenPort:              32030,
+		RelayPorts:              []uint16{32031, 32032},
+		MaxBandwidthMbps:        25,
+		MaxSessionBandwidthMbps: 5,
+	}
+}
+
+func loadConfig(path string, upgrade bool, logger *slog.Logger) (config, error) {
 	cfg := config{
 		Listen:         "127.0.0.1:8080",
 		StunServers:    []string{"stun:stun.cloudflare.com:3478"},
@@ -30,6 +41,7 @@ func loadConfig(path string) (config, error) {
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		cfg.EmbeddedTURN = embeddedTemplate()
 		data, err = json.MarshalIndent(cfg, "", "    ")
 		if err != nil {
 			return cfg, err
@@ -58,5 +70,78 @@ func loadConfig(path string) (config, error) {
 	if err := decoder.Decode(&cfg); err != nil {
 		return cfg, err
 	}
+	if upgrade {
+		if err := completeEmbeddedConfig(path, data, cfg); err != nil {
+			logger.Warn("无法补全 embeddedTurn 配置，继续使用现有配置", "error", err)
+		}
+	}
 	return cfg, nil
+}
+
+// 仅补全缺失的配置，命令行覆盖值不写回磁盘。
+func completeEmbeddedConfig(path string, data []byte, cfg config) error {
+	var fields struct {
+		Embedded map[string]json.RawMessage `json:"embeddedTurn"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if cfg.EmbeddedTURN == nil {
+		cfg.EmbeddedTURN = embeddedTemplate()
+	} else {
+		// 没有配置过的监听端口只用于关闭状态下的示例，不能替已启用的服务猜测映射。
+		c := *cfg.EmbeddedTURN
+		defaults := embeddedTemplate()
+		if !c.Enabled {
+			if fields.Embedded["listenPort"] == nil {
+				c.ListenPort = defaults.ListenPort
+			}
+			if fields.Embedded["relayPorts"] == nil {
+				c.RelayPorts = defaults.RelayPorts
+			}
+		}
+		if fields.Embedded["maxBandwidthMbps"] == nil {
+			c.MaxBandwidthMbps = defaults.MaxBandwidthMbps
+		}
+		if fields.Embedded["maxSessionBandwidthMbps"] == nil {
+			c.MaxSessionBandwidthMbps = defaults.MaxSessionBandwidthMbps
+			if c.MaxBandwidthMbps > 0 {
+				c.MaxSessionBandwidthMbps = min(c.MaxSessionBandwidthMbps, c.MaxBandwidthMbps)
+			}
+		}
+		cfg.EmbeddedTURN = &c
+	}
+	for _, key := range []string{"enabled", "publicHost", "listenPort", "relayPorts", "tcp", "maxBandwidthMbps", "maxSessionBandwidthMbps"} {
+		if fields.Embedded[key] == nil {
+			return replaceConfig(path, cfg)
+		}
+	}
+	return nil
+}
+
+func replaceConfig(path string, cfg config) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0222 == 0 {
+		return errors.New("跳过只读或非普通配置文件")
+	}
+	data, err := json.MarshalIndent(cfg, "", "    ")
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".bedlink-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(append(data, '\n'))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Chmod(file.Name(), info.Mode().Perm()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }

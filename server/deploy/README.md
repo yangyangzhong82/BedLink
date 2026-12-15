@@ -1,40 +1,68 @@
-# 大厅与 coturn 部署
+# 大厅与 TURN 中继部署
+
+玩家优先尝试 P2P 直连。若双方能连接大厅，却经常无法跨网进入世界，可配置 TURN 中继。**内置 TURN 和外部 coturn 任选一种。**
 
 ## Windows / NAT VPS 内置 TURN <a id="embedded-turn"></a>
 
-`bedlink-server.exe` 已包含 TURN。未配置 `embeddedTurn` 时维持原行为，不会增加监听端口。内置和外部 TURN 二选一。
+首次运行 `bedlink-server.exe` 会生成 `bedlink-server.json`。新版正常启动时会补齐旧配置缺少的 `embeddedTurn` 字段，保留已有值。只读配置无法写回时，服务端会记录警告并继续运行。
 
-1. 在 VPS 面板确认有一个 UDP 监听端口和一组 UDP 中继端口。公网与内网端口号须相同，所有端口须共用同一公网 IPv4。端口可以不连续；Windows 防火墙也要允许这些端口。若大厅只用 TCP，可复用相同端口号的空闲 UDP 映射作为 TURN 监听端口，保持 `tcp: false`。不要使用 BDS、远程桌面等已占用的 UDP 端口。
-2. 停止旧大厅，将新版 `bedlink-server.exe` 和本目录的 `start-embedded-turn.ps1` 放到原 `bedlink-server.json` 同目录。进入该目录，在 PowerShell 中运行下方命令。所有示例域名、端口都要换成自己的映射；脚本不会替你设置 NAT 或防火墙。
+### 1. 确认端口
+
+下表沿用自动生成的 TURN 端口，假设大厅设为 `"listen": ":32030"`。请按实际分配的端口调整防火墙和 VPS 映射。
+
+| 端口 | 用途 | 对应配置 |
+| --- | --- | --- |
+| TCP 32030 | 大厅连接 | `listen` |
+| UDP 32030 | TURN 入口 | `embeddedTurn.listenPort` |
+| UDP 32031、32032 | 转发游戏数据 | `embeddedTurn.relayPorts` |
+
+大厅支持双栈监听，内置 TURN 仅支持 IPv4。所有 TURN 端口须共用一个公网 IPv4，公网与内网端口号一一对应且相同。中继端口可以不连续。大厅已占用同号 TCP 端口时，保持 `tcp` 为 `false`。
+
+### 2. 启用中继
+
+停止服务，打开 `bedlink-server.json`。确认 `turn.urls` 为 `[]`、`turn.staticAuthSecret` 为 `""`。按下表示例修改已有的 `embeddedTurn`，保存后重启。
+
+| 字段 | 示例值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 开启内置中继，默认关闭 |
+| `publicHost` | `"turn.example.org"` | 换成公网 IPv4 或仅解析到一个公网 IPv4 的域名，省略协议和端口。IP 变化后需重启 |
+| `listenPort` | `32030` | TURN 入口端口 |
+| `relayPorts` | `[32031, 32032]` | 每次分配占一个 UDP 端口，房主和加入者可能各占一个。多人联机或重连时可能需要更多 |
+| `tcp` | `false` | 开启后额外监听同号 TCP 端口，仍需 UDP 中继端口 |
+| `maxBandwidthMbps` | `25` | 所有中继会话合计带宽上限，单位 Mbps |
+| `maxSessionBandwidthMbps` | `5` | 每个会话的带宽上限，不能超过总上限 |
+
+首次启用会在配置旁生成 `<配置文件名>.turn.key`。**请限制文件访问权限，勿公开或分发密钥。** 临时凭据有效期由 `turn.ttlSec` 控制，默认 600 秒。
+
+### 3. 确认是否可用
+
+重启后请房主重新发布房间。在另一网络运行 `.\check-room.exe -relay -join`，选择同一大厅和房间。数据通道建立并收到 `NetworkSettings`，说明中继传输已打通。
+
+| 日志 | 含义与处理 |
+| --- | --- |
+| `embedded TURN listening` | TURN 入口已监听。若外网连不上，核对公网地址和 UDP 映射。 |
+| `TURN relay allocated` | 已分配中继端口。直连协商期间也可能出现，单凭这条日志无法判断最终路径。 |
+| `TURN 无可用中继端口` | 检查端口占用。若经常满，对应增加 UDP 映射、防火墙放行端口和 `relayPorts` 条目。 |
+| `TURN relay released` | 端口已释放。`bytes` 统计收发总量，`rate_drops` 大于 0 表示触发限速丢包。 |
+
+<details>
+<summary>可选方式 · 用 PowerShell 生成独立配置</summary>
+
+若原配置未启用 TURN，把 `start-embedded-turn.ps1` 放在服务端程序旁，停止大厅后在该目录执行下方命令。请替换示例域名和端口，先自行配置防火墙和 NAT 映射。
 
 ```powershell
-.\start-embedded-turn.ps1 -PublicHost turn.example.org -ListenPort 32026 -RelayPorts 32027,32028
+.\start-embedded-turn.ps1 -PublicHost turn.example.org -ListenPort 32030 -RelayPorts 32031,32032
 ```
 
-脚本复制原有 JSON 配置并加入下方顶层字段，生成 `bedlink-server.nat.json`；不覆盖已有文件。后续直接运行 `.\start-embedded-turn.ps1` 或 `.\bedlink-server.exe -config .\bedlink-server.nat.json`。若原服务用了 `-listen` 临时指定大厅地址，请将同一地址写入新配置的 `listen`。修改配置后重启。如果不用脚本，直接在原配置中添加以下字段并照常启动：
+脚本根据原配置生成 `bedlink-server.nat.json` 并启动服务，已有文件不会被覆盖。原先用 `-listen` 临时指定的地址需写入配置。后续直接运行 `.\start-embedded-turn.ps1`。回退时先停止新进程，再用原配置启动。
 
-```json
-"embeddedTurn": {
-    "enabled": true,
-    "publicHost": "turn.example.org",
-    "listenPort": 32026,
-    "relayPorts": [32027, 32028],
-    "tcp": false,
-    "maxBandwidthMbps": 25,
-    "maxSessionBandwidthMbps": 5
-}
-```
-
-- `publicHost` 填公网 IPv4 或仅解析到一个公网 IPv4 的域名，不加协议或端口。服务启动时解析，IP 变更后需重启。首次启动在配置文件旁生成 `<配置文件名>.turn.key`，限制目录访问权限，勿上传、分发或放进公开目录。保留 `turn.urls: []`、`turn.staticAuthSecret: ""`，凭据有效期沿用 `turn.ttlSec`（默认 600 秒，长局按需增大）。公网大厅建议使用 WSS。
-- 一次分配占一个 UDP 中继端口，按需绑定、释放后复用。建议至少两个中继端口供房主和客机各申请一次；多网卡、同时进房、重连可能需要更多，端口数不等于玩家数。可选 `-tcp` 额外开启同号 TCP 入口，仍需 UDP 中继端口，且可能增加分配数。两端都在本机中继时通过本地回环转发。
-- 默认按中继套接字收发的有效载荷合计限速，总计 25 Mbps、每会话 5 Mbps，超限丢包；不包括协议开销，双中继数据在两端分别计量。启动日志 `embedded TURN listening` 只代表入口已监听；`TURN relay allocated` 表示分配成功，释放时输出流量与限速丢包数。出现「无可用中继端口」时检查占用或增加映射。
-- 重启后让房主重新发布房间，在异地运行 `.\check-room.exe -relay -join` 并选择相同大厅和房间。看到 `typ=relay` 只代表拿到候选；数据通道建立后收到 `NetworkSettings` 才说明传输已打通。若回退到旧配置，先停掉新进程再用原配置启动。
+</details>
 
 ## Linux / 外部 coturn
 
 本目录提供面向 Linux 服务器的 Docker Compose 模板（使用 `host` 网络模式）。
 
-## 快速部署
+### 快速部署
 
 1. 将 `bedlink-server.example.json` 复制为同目录的 `bedlink-server.json`。
 2. 将 `bedlink-server.json` 和 `turnserver.conf` 中的 `turn.example.org` 改为你的 TURN 节点域名，并解析到节点公网 IP。
@@ -47,12 +75,12 @@
 docker compose up -d --build
 ```
 
-## 网络与配置说明
+### 网络与配置说明
 
 - **大厅监听**：默认监听 `127.0.0.1:8080`，建议由同机反向代理提供 `wss://大厅域名/ws`。如需客户端直连，将 `listen` 改为 `0.0.0.0:8080` 并放行 TCP `8080`。
 - **TURN 协议**：`turn.urls` 支持多个 `turn:` / `turns:` 地址。若使用 `turns:`，需自行在 `turnserver.conf` 配置证书、启用 TLS 并放行对应端口。
 - **凭据有效期**：入房授权时按会话签发临时凭据（`过期时间戳:会话ID` + Base64 HMAC-SHA1），`ttlSec` 默认 `600` 秒（可配 `1–86400` 秒）。当前不支持会话内自动续签，长时中继建议适当调大，且需保证大厅与 coturn 系统时间同步。
-- **仅用 STUN（关闭 TURN）**：将 `turn.urls` 设为 `[]`、`turn.staticAuthSecret` 设为 `""` 即可。STUN 仅辅助直连，TURN 会在无法直连时转发游戏数据并消耗中继带宽。
+- **关闭大厅提供的中继**　将 `embeddedTurn.enabled` 设为 `false`、`turn.urls` 设为 `[]`、`turn.staticAuthSecret` 设为 `""`，保留可用的 `stunServers`。原版客户端仍可能提供其他中继候选。
 
 大厅在凭据接近到期前复用同一会话的 TURN 凭据。整个大厅最多突发签发 64 份，之后每秒补充 2 份。配额用尽时，新申请先使用 STUN 直连。coturn 模板将单会话和实例总带宽分别设为 1 MB/s 和 10 MB/s，可以按节点容量调整。
 

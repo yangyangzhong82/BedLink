@@ -20,9 +20,52 @@ const bedlinkPage = (() => {
         }
         originalConsoleError.apply(console, args);
     };
-    function roster(h, room) {
-        if (!Array.isArray(room.playerNames) || !room.playerNames.length) return null;
-        return h("div", { style: { wordBreak: "break-all" } }, labels.player_names + "  " + room.playerNames.join(", "));
+
+    const column = { display: "flex", flexDirection: "column", minWidth: 0 };
+    const row = { display: "flex", flexDirection: "row", alignItems: "center", minWidth: 0 };
+    const grow = { flexGrow: 1, flexShrink: 1, minWidth: 0 };
+    const wrap = { wordBreak: "break-all" };
+    const muted = { color: "#d0d1d4", fontSize: "1.4rem" };
+    const heading = { ...wrap, fontSize: "2rem" };
+    const card = { ...column, backgroundColor: "#313233", padding: "1.2rem", marginBottom: "0.8rem" };
+    const actionWidth = { width: "16rem", maxWidth: "100%", flexShrink: 0 };
+    const occupancy = room => room.currentPlayers + " / " + room.maxPlayers;
+
+    function controls(h) {
+        const gap = () => h(Ud, { size: 2 });
+        const button = (text, onClick, disabled, variant = "secondary") =>
+            h(Cg, { onClick, disabled: !!disabled, variant }, text);
+
+        function page(view, title, back, tools, ...children) {
+            const side = { ...actionWidth, maxWidth: "30%" };
+            const body = h("div", { style: { ...column, flexGrow: 1, flexShrink: 0, padding: "0.8rem" } }, ...children);
+            // 原版 ScrollView 处理滚轮、拖动和焦点跟随。只在切换页面时重置滚动位置。
+            const scroll = typeof qp === "function"
+                ? h(qp, { key: view, checkForDynamicScrollArea: true }, body)
+                : h("div", { key: view, style: { ...column, flex: 1, minHeight: 0, overflowY: "auto" } }, body);
+            return h("div", { style: { ...column, width: "100%", height: "100%", minHeight: 0,
+                backgroundColor: "#1e1e1f", color: "#ffffff", boxSizing: "border-box", overflow: "hidden" } },
+                h("div", { style: { ...row, flexShrink: 0, padding: "0.8rem 1.2rem", backgroundColor: "#313233" } },
+                    h("div", { style: side }, back),
+                    h("div", { style: { ...grow, fontSize: "2rem", textAlign: "center" } }, title),
+                    h("div", { style: side }, tools)),
+                h("div", { style: { ...column, flex: 1, minHeight: 0, padding: "0 0.8rem" } }, scroll));
+        }
+        function message(text, error = false) {
+            return text ? h("div", { style: { ...wrap, padding: "0.8rem", marginBottom: "0.8rem",
+                backgroundColor: error ? "#542326" : "#353638", color: error ? "#ffb8b8" : "#ffffff" } }, text) : null;
+        }
+        function field(label, value) {
+            return h("div", { style: { ...row, padding: "0.7rem 0", borderBottom: "0.2rem solid #48494a" } },
+                h("div", { style: { ...muted, width: "38%", paddingRight: "0.8rem" } }, label),
+                h("div", { style: { ...grow, ...wrap, flexBasis: 0, textAlign: "right" } }, value || "—"));
+        }
+        function roster(room) {
+            if (!Array.isArray(room.playerNames) || !room.playerNames.length) return null;
+            return h("div", { style: { ...muted, ...wrap, marginTop: "0.6rem" } },
+                labels.player_names + "  " + room.playerNames.join(", "));
+        }
+        return { page, button, gap, message, field, roster };
     }
     let serial = 0;
     function encodeAction(action) {
@@ -132,17 +175,13 @@ const bedlinkPage = (() => {
             setNotice("");
             setSettings(true);
         }
-        function button(text, click, disabled, variant = "secondary") {
-            return h(Cg, { onClick: click, disabled: !!disabled, variant }, text);
-        }
-        const gap = () => h(Ud, { size: 2 });
-        const line = { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between" };
+        const { page, button, gap, message, field, roster } = controls(h);
         const unconfigured = state && state.status === "unconfigured";
         const showSettings = settings || unconfigured;
         const connectionAction = state && connectionActions[state.status];
         const rooms = state ? state.rooms : [];
         const selected = rooms.find(room => room.roomId === selectedId);
-        const occupancy = room => room.currentPlayers + " / " + room.maxPlayers;
+        const online = state && state.status === "online";
         function rtt(ms) {
             return Number.isFinite(ms) && ms >= 0 ? ms + " ms" : "—";
         }
@@ -169,26 +208,35 @@ const bedlinkPage = (() => {
         }
         function roomRow(room) {
             const open = () => openDetails(room.roomId);
-            return h("div", { key: room.roomId, onClick: open, style: {
-                ...line, backgroundColor: "#353638", marginBottom: "0.4rem", padding: "0.6rem"
-            } }, h("div", { style: { flex: 1, minWidth: 0, wordBreak: "break-all" } },
-                h("div", null, room.roomName),
-                h("div", null, labels.room_host + "  " + room.hostName + "   " + occupancy(room)),
-                h("div", { style: { color: "#c6c6c6" } }, labels.game_version + "  " + (room.mcVersion || "—")
-                    + "   " + labels.protocol + "  " + (room.protocolVersion || "—")
-                    + "   " + labels.latency + "  " + latency(room)),
-                roster(h, room)),
-                h("div", { onClick: e => e.stopPropagation() },
-                    button(labels.room_details, open, false), roomAction(room)));
+            return h("div", { key: room.roomId, onClick: open, style: { ...card, ...row, flexWrap: "wrap",
+                borderLeft: "0.4rem solid " + (room.state === "full" ? "#8c8d90" : "#6cc349") } },
+                h("div", { style: { ...grow, ...wrap, flexBasis: "28rem", paddingRight: "1.2rem" } },
+                    h("div", { style: heading }, room.roomName),
+                    h("div", { style: { marginTop: "0.4rem" } }, labels.room_host + "  " + room.hostName
+                        + "     " + labels.room_players + "  " + occupancy(room)),
+                    h("div", { style: { ...muted, marginTop: "0.4rem" } }, labels.game_version + "  " + (room.mcVersion || "—")
+                        + "     " + labels.protocol + "  " + (room.protocolVersion || "—")
+                        + "     " + labels.latency + "  " + latency(room)),
+                    roster(room)),
+                h("div", { style: actionWidth, onClick: e => e.stopPropagation() },
+                    roomAction(room), gap(), button(labels.room_details, open, false)));
         }
-        function field(label, value) {
-            return h("div", { style: { ...line, padding: "0.3rem 0" } },
-                h("div", { style: { color: "#c6c6c6", marginRight: "1rem" } }, label),
-                h("div", { style: { flexShrink: 1, wordBreak: "break-all" } }, value || "—"));
+        function roomList() {
+            if (rooms.length) return h("div", null,
+                h("div", { style: { marginBottom: "0.8rem" } }, labels.public_rooms + " (" + rooms.length + ")"),
+                rooms.map(roomRow));
+            if (!online) return null;
+            return h("div", { style: { ...column, flexGrow: 1, alignItems: "center", justifyContent: "center",
+                padding: "1.6rem 0", textAlign: "center" } },
+                // 复用世界页的空列表插画。
+                typeof Pie === "string" ? h("img", { src: Pie, alt: "", style: {
+                    width: "22.4rem", height: "9.6rem", imageRendering: "pixelated", marginBottom: "1.2rem" } }) : null,
+                h("div", { style: { fontSize: "2rem" } }, labels.empty),
+                h("div", { style: { ...muted, maxWidth: "46rem", marginTop: "0.6rem" } }, labels.empty_hint));
         }
         function diagnosticDetails() {
             const info = state.diagnostics;
-            return h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
+            return h("div", { style: card },
                 field(labels.diag_connection, labels[state.status]),
                 field(labels.protocol, info.protocol),
                 field(labels.diag_last_error, info.lastError),
@@ -197,42 +245,53 @@ const bedlinkPage = (() => {
                 field(labels.diag_turn, info.hasTurnConfig ? labels.diag_turn_received : labels.diag_turn_missing));
         }
         function roomDetails(room) {
-            if (!room) return h("div", null, state && state.status === "online" ? labels.room_gone : "");
-            return h("div", { style: { padding: "0.7rem", backgroundColor: "#353638" } },
-                h("div", { style: { fontSize: "1.25rem", wordBreak: "break-all" } }, room.roomName), gap(),
-                field(labels.room_host, room.hostName), field(labels.world, room.worldName),
-                field(labels.mode, room.gameMode), field(labels.region, room.region),
-                field(labels.game_version, room.mcVersion), field(labels.protocol, room.protocolVersion),
-                field(labels.latency, latency(room)),
-                field(labels.viewer_rtt, rtt(state.lobbyRttMs)), field(labels.host_rtt, rtt(room.hostLobbyRttMs)),
-                field(labels.room_players, occupancy(room)), roster(h, room),
-                field(labels.room_id, room.roomId), gap(), roomAction(room));
+            if (!room) return online ? message(labels.room_gone, true) : null;
+            return h("div", null,
+                h("div", { style: { ...card, ...row, flexWrap: "wrap" } },
+                    h("div", { style: { ...heading, ...grow, flexBasis: "22rem" } }, room.roomName),
+                    h("div", { style: actionWidth }, roomAction(room))),
+                h("div", { style: card },
+                    field(labels.room_host, room.hostName), field(labels.room_players, occupancy(room)), roster(room)),
+                h("div", { style: card },
+                    field(labels.world, room.worldName), field(labels.mode, room.gameMode), field(labels.region, room.region),
+                    field(labels.game_version, room.mcVersion), field(labels.protocol, room.protocolVersion),
+                    field(labels.room_id, room.roomId)),
+                h("div", { style: card }, field(labels.latency, latency(room)),
+                    field(labels.viewer_rtt, rtt(state.lobbyRttMs)), field(labels.host_rtt, rtt(room.hostLobbyRttMs))));
+        }
+        function statusBar() {
+            const status = state ? state.retryMessage || labels[state.status] : labels.loading;
+            const color = online ? "#86d562" : !state || state.status === "offline" ? "#b1b2b5" : "#ffda79";
+            const ping = online && Number.isFinite(state.lobbyRttMs) && state.lobbyRttMs >= 0 ? rtt(state.lobbyRttMs) : "";
+            const action = !showSettings && !selectedId && connectionAction;
+            return h("div", { style: { ...row, flexWrap: "wrap", marginBottom: "0.8rem" } },
+                h("div", { style: { ...row, ...grow, flexBasis: "20rem", padding: "0.8rem 0" } },
+                    h("div", { style: { width: "1rem", height: "1rem", backgroundColor: color, marginRight: "0.8rem" } }),
+                    h("div", { style: { ...grow, color } }, status + (ping ? "    " + ping : ""))),
+                action ? h("div", { style: { ...actionWidth, marginRight: "0.8rem" } },
+                    button(action[0], () => act(action[1]), busy, online ? "secondary" : "primary")) : null,
+                !selectedId ? h("div", { style: actionWidth }, button(labels.diagnostics, () => {
+                    setNotice(""); setDiagnostics(true);
+                }, !state || busy)) : null);
+        }
+        function settingsForm() {
+            return h("div", { style: card },
+                h(Og, { label: labels.address, value: address, maxLength: 1024, onChange: setAddress }), gap(),
+                h("div", { style: row },
+                    h("div", { style: grow }, labels.auto),
+                    h("div", { style: { width: "10rem", flexShrink: 0 } },
+                        button(automatic ? labels.on : labels.off, () => setAutomatic(!automatic), busy))), gap(),
+                button(labels.apply, () => act("save", { address, automatic }), busy, "primary"));
         }
 
-        return h("div", { style: { display: "flex", flexDirection: "column", width: "100%", height: "100%",
-            backgroundColor: "#202122", color: "#ffffff", padding: "1rem", boxSizing: "border-box" } },
-            h("div", { style: line }, h("div", { style: { width: "22%" } },
-                button(labels.back, back, busy)),
-                h("div", null, diagnostics ? labels.diagnostics : unconfigured ? labels.configure : showSettings ? labels.settings
-                    : selectedId ? labels.room_details : labels.title),
-                h("div", { style: { width: "30%" } }, diagnostics || showSettings || selectedId
-                    ? null : button(labels.settings, edit, !state || busy))), gap(),
-            diagnostics ? diagnosticDetails() : h(t.Fragment, null,
-                h("div", { style: line },
-                    h("div", null, state ? state.retryMessage || labels[state.status] : labels.loading),
-                    !showSettings && !selectedId && connectionAction
-                        ? button(connectionAction[0], () => act(connectionAction[1]), busy) : null,
-                    !selectedId ? button(labels.diagnostics, () => { setNotice(""); setDiagnostics(true); }, !state || busy) : null),
-                state && state.error ? h("div", null, state.error) : null, gap(),
-                showSettings ? h("div", null,
-                    h(Og, { label: labels.address, value: address,
-                        maxLength: 1024, onChange: setAddress }), gap(),
-                    button(labels.auto + "  " + (automatic ? labels.on : labels.off), () => setAutomatic(!automatic), busy),
-                    gap(), button(labels.apply, () => act("save", { address, automatic }), busy, "primary"))
-                : h("div", { style: { flexGrow: 1, minHeight: 0, overflowY: "auto" } },
-                    selectedId ? roomDetails(selected) : rooms.length ? rooms.map(roomRow)
-                        : h("div", null, state && state.status === "online" ? labels.empty : ""))),
-            h("div", null, notice));
+        const view = diagnostics ? "diagnostics" : showSettings ? "settings" : selectedId ? "details" : "rooms";
+        const title = diagnostics ? labels.diagnostics : unconfigured ? labels.configure : showSettings ? labels.settings
+            : selectedId ? labels.room_details : labels.title;
+        return page(view, title, button(labels.back, back, busy),
+            view === "rooms" ? button(labels.settings, edit, !state || busy) : null,
+            diagnostics ? null : statusBar(),
+            message(notice), message(!diagnostics && state && state.error, true),
+            diagnostics ? diagnosticDetails() : showSettings ? settingsForm() : selectedId ? roomDetails(selected) : roomList());
     }
 
     function SettingsCreatePanel({ close, react }) {
@@ -294,31 +353,21 @@ const bedlinkPage = (() => {
         const room = activeRoom && state.rooms.find(entry => entry.roomId === state.room);
         const canCreate = state && state.canCreate;
         const status = state ? state.createBlockedReason || labels[state.status] : labels.loading;
-        const gap = () => h("div", { style: { height: "16px" } });
-        const button = (text, onClick, disabled, primary = false) =>
-            h(Cg, { onClick, disabled: !!disabled, variant: primary ? "primary" : "secondary" }, text);
-
-        return h("div", { style: { display: "flex", flexDirection: "column", width: "100%", height: "100%",
-            backgroundColor: "#202122", color: "#ffffff", padding: "1rem", boxSizing: "border-box", overflowY: "auto" } },
-            h("div", { style: { wordBreak: "break-all" } }, activeRoom ? (room ? room.roomName : name.trim() || labels.room_name) : labels.create_room), gap(),
-            activeRoom
-                ? h("div", null,
-                    h("div", { style: { wordBreak: "break-all" } }, state.publishNotice || labels.room_active), gap(),
-                    room ? h("div", null,
-                        h("div", { style: { wordBreak: "break-all" } }, labels.room_host + "  " + room.hostName),
-                        h("div", null, labels.room_players + "  " + room.currentPlayers + " / " + room.maxPlayers),
-                        roster(h, room))
-                        : h("div", null, labels.loading), gap(),
-                    h("div", null, labels.room_id),
-                    h("div", { style: { wordBreak: "break-all" } }, state.room), gap(),
-                    h("div", { style: { width: "12rem", maxWidth: "100%" } },
-                        button(labels.close_room, () => act("leave"), busy || state.pending)))
-                : h("div", null,
-                    h(Og, { label: labels.room_name, value: name, maxLength: 48, onChange: setName }), gap(),
-                    h("div", null, status), gap(),
-                    button(labels.create, () => act("create", name.trim()), busy || !canCreate || !name.trim(), true)),
-            notice ? h("div", null, notice) : state && state.error ? h("div", null, state.error) : null, gap(),
-            h("div", { style: { width: "8rem", maxWidth: "100%" } }, button(labels.back, close, busy)));
+        const { page, button, gap, message, field, roster } = controls(h);
+        return page(activeRoom ? "host" : "create", labels.create_room, button(labels.back, close, busy), null,
+            message(notice), message(!notice && state && state.error, true),
+            activeRoom ? h("div", null,
+                h("div", { style: card },
+                    h("div", { style: heading }, room ? room.roomName : name.trim() || labels.room_name), gap(),
+                    message(state.publishNotice || labels.room_active),
+                    room ? h("div", null, field(labels.room_host, room.hostName),
+                        field(labels.room_players, occupancy(room)), roster(room)) : h("div", null, labels.loading),
+                    field(labels.room_id, state.room)),
+                button(labels.close_room, () => act("leave"), busy || state.pending))
+            : h("div", { style: card },
+                h(Og, { label: labels.room_name, value: name, maxLength: 48, onChange: setName }), gap(),
+                h("div", { style: muted }, status), gap(),
+                button(labels.create, () => act("create", name.trim()), busy || !canCreate || !name.trim(), "primary")));
     }
 
     return {

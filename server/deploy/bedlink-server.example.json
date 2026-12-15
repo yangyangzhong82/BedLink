@@ -11,5 +11,17 @@
         ],
         "staticAuthSecret": "REPLACE_WITH_YOUR_RANDOM_SECRET",
         "ttlSec": 600
+    },
+    "embeddedTurn": {
+        "enabled": false,
+        "publicHost": "",
+        "listenPort": 32030,
+        "relayPorts": [
+            32031,
+            32032
+        ],
+        "tcp": false,
+        "maxBandwidthMbps": 25,
+        "maxSessionBandwidthMbps": 5
     }
 }

@@ -11,6 +11,8 @@
     "page.settings": "Lobby settings",
     "page.back": "Back",
     "page.empty": "No public rooms are available.",
+    "page.public_rooms": "Public rooms",
+    "page.empty_hint": "To host a game, open a local world and select Create multiplayer room in Settings.",
     "page.join": "Request to join",
     "page.leave": "Leave room",
     "page.on": "On",

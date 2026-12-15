@@ -41,6 +41,7 @@
 #include <random>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <Windows.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -161,8 +162,18 @@ struct Publication {
     std::string name, lastRoom;
 };
 
+// 只暂存单独发来的 Trickle ICE 中继候选，原版 SDP 和直连候选始终立即交付。
+struct DirectWindow {
+    struct Candidate {
+        std::string data, messageId;
+    };
+    Clock::time_point      until;
+    std::vector<Candidate> relays;
+};
+
 struct Lobby {
     network::SignalingRouter&                      router = network::SignalingRouter::getInstance();
+    std::map<uint64_t, DirectWindow>               directWindows;
     std::shared_ptr<WsClient>                      socket;
     std::map<std::string, Json>                    rooms;
     std::vector<std::string>                       stunServers;
@@ -201,6 +212,7 @@ struct Lobby {
 
     void clearRoom() {
         if (host && publication) setPublished(false);
+        directWindows.clear();
         guestClient = nullptr;
         joinSubmitted = false;
         lastJoinScreen.clear();
@@ -312,7 +324,11 @@ struct Lobby {
             auto const* uri = server.mUri.c_str();
             return _strnicmp(uri, "turn:", 5) == 0 || _strnicmp(uri, "turns:", 6) == 0;
         });
-        if (servers.empty()) {
+        // 仅下发 TURN 时也需要 STUN 来探测公网直连地址。
+        if (std::ranges::none_of(servers, [](auto const& server) {
+                auto const* uri = server.mUri.c_str();
+                return _strnicmp(uri, "stun:", 5) == 0 || _strnicmp(uri, "stuns:", 6) == 0;
+            })) {
             auto append = [&](std::string const& uri) {
                 if (!uri.empty() && !std::ranges::any_of(servers, [&](auto const& s) { return s.mUri == uri; })) {
                     servers.push_back({uri, {}, {}});
@@ -348,6 +364,40 @@ struct Lobby {
         });
         diag::event("room_enter role={} local={}", asHost ? "host" : "guest", localId);
         logger.info(tr("lobby.room", room));
+    }
+
+    void releaseRelays(uint64_t peer) {
+        auto window = directWindows.extract(peer);
+        if (window.empty()) return;
+        for (auto const& candidate : window.mapped().relays) {
+            router.deliver(peer, localId, candidate.data, candidate.messageId);
+        }
+    }
+
+    void receiveSignal(uint64_t peer, std::string const& data, std::string const& messageId) {
+        if (data.starts_with("CONNECTREQUEST ") || data.starts_with("CONNECTRESPONSE ")) {
+            // 从收到对端握手开始计时，避免把进度页加载时间算进直连窗口。
+            directWindows.erase(peer);
+            if (router.deliver(peer, localId, data, messageId)) {
+                directWindows.emplace(peer, DirectWindow{Clock::now() + 500ms, {}});
+            }
+            return;
+        }
+        if (data.starts_with("CONNECTERROR ")) directWindows.erase(peer);
+        if (data.starts_with("CANDIDATEADD ") && data.find(" typ relay") != std::string::npos) {
+            auto it = directWindows.find(peer);
+            if (it != directWindows.end()) {
+                auto& window = it->second;
+                // 每个对端单独限量。超限即提前放行，保留中继的到达顺序。
+                if (Clock::now() < window.until && window.relays.size() < 16 && data.size() <= 2048
+                    && messageId.size() <= 128) {
+                    window.relays.push_back({data, messageId});
+                    return;
+                }
+                releaseRelays(peer);
+            }
+        }
+        router.deliver(peer, localId, data, messageId);
     }
 
     void receive(Json const& message) {
@@ -475,6 +525,7 @@ struct Lobby {
             } else if (type == "room.guest_bound" && !host) {
                 auto previous = localId;
                 localId = p.at("guestNetherNetId").get<uint64_t>();
+                if (previous != localId) directWindows.clear();
                 diag::event("guest_bound old={} new={}", previous, localId);
                 logger.info(tr("lobby.bind_confirmed", localId));
             } else if (type == "room.peer_authorized" && host) {
@@ -486,13 +537,13 @@ struct Lobby {
                 logger.info(tr("lobby.peer_authorized", guest, ttl.count(), xboxLobbyJoinability(), xboxBroadcastSetting()));
             } else if (type == "room.peer_left" && host) {
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
+                directWindows.erase(guest);
                 router.revokeGuest(localId, guest);
                 diag::event("peer_left host={} guest={}", localId, guest);
                 logger.info(tr("lobby.peer_left", guest));
             } else if (type == "signal.deliver" && p.at("to") == localId) {
-                router.deliver(
+                receiveSignal(
                     p.at("from").get<uint64_t>(),
-                    localId,
                     p.at("data").get_ref<std::string const&>(),
                     p.at("messageId").get_ref<std::string const&>()
                 );
@@ -623,6 +674,11 @@ struct Lobby {
         if (!room.empty() && !host && grantEnd != Clock::time_point{} && now >= grantEnd) {
             router.clearJoinTarget();
             grantEnd = {};
+        }
+        if (pending == "leave") directWindows.clear();
+        for (auto it = directWindows.begin(); it != directWindows.end();) {
+            auto current = it++;
+            if (now >= current->second.until) releaseRelays(current->first);
         }
     }
 

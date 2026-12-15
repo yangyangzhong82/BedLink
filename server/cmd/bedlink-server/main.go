@@ -41,7 +41,7 @@ func run(logger *slog.Logger, level *slog.LevelVar) error {
 		}
 		*path = filepath.Join(filepath.Dir(exe), "bedlink-server.json")
 	}
-	cfg, err := loadConfig(*path)
+	cfg, err := loadConfig(*path, !*check, logger)
 	if err != nil {
 		return fmt.Errorf("无法加载服务端配置 %s：%w", *path, err)
 	}
