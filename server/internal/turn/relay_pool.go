@@ -40,8 +40,9 @@ func allowPeer(_ net.Addr, peer net.IP) bool {
 }
 
 type sessionBudget struct {
+	mu    sync.Mutex // 同一会话的所有中继端口共用一次检查和扣费。
 	limit *rate.Limiter
-	refs  int
+	refs  int // 由 relayPool.mu 保护。
 }
 
 type relayPool struct {
@@ -95,7 +96,7 @@ func (p *relayPool) AllocatePacketConn(req pion.AllocateListenerConfig) (net.Pac
 			p.sessions[req.UserID] = budget
 		}
 		budget.refs++
-		conn := &relayConn{PacketConn: udp, pool: p, port: port, user: req.UserID, limit: budget.limit}
+		conn := &relayConn{PacketConn: udp, pool: p, port: port, user: req.UserID, budget: budget}
 		p.active[port] = conn
 		p.logger.Info("TURN relay allocated", "port", port, "active", len(p.active), "capacity", len(p.ports))
 		return conn, &net.UDPAddr{IP: p.publicIP, Port: port}, nil
@@ -121,7 +122,7 @@ type relayConn struct {
 	pool      *relayPool
 	port      int
 	user      string
-	limit     *rate.Limiter
+	budget    *sessionBudget
 	bytes     atomic.Int64
 	dropped   atomic.Int64
 	closeOnce sync.Once
@@ -129,12 +130,15 @@ type relayConn struct {
 }
 
 func (c *relayConn) consume(n int) bool {
+	c.budget.mu.Lock()
+	defer c.budget.mu.Unlock()
+	// 同一时刻预查和扣减，期间没有其他端口能消耗会话额度。
 	now := time.Now()
-	if !c.limit.AllowN(now, n) || !c.pool.total.AllowN(now, n) {
+	if c.budget.limit.TokensAt(now) < float64(n) || !c.pool.total.AllowN(now, n) {
 		c.dropped.Add(1)
 		return false
 	}
-	return true
+	return c.budget.limit.AllowN(now, n)
 }
 
 func (c *relayConn) activePeer(port int) bool {

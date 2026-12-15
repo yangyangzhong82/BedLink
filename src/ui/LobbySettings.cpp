@@ -26,6 +26,7 @@ constexpr UINT                  savedMessage    = WM_APP + 1;
 constexpr UINT                  activateMessage = WM_APP + 2;
 std::mutex                      dialogMutex;
 std::shared_ptr<SettingsDialog> active;
+std::jthread                    dialogThread;
 ll::event::ListenerPtr          hotkey;
 bool                            enabled = false;
 
@@ -103,7 +104,7 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return TRUE;
     case WM_DESTROY: {
         std::lock_guard lock(dialogMutex);
-        if (active && active->window == window) active.reset();
+        if (active && active->window == window) active->window = nullptr;
         PostQuitMessage(0);
         return TRUE;
     }
@@ -131,9 +132,22 @@ void runDialog(HWND owner, std::shared_ptr<SettingsDialog> const& dialog) {
             }
         }
     } else {
-        logger.error(tr("settings.open_failed", GetLastError()));
+        auto error = GetLastError();
+        std::lock_guard lock(dialogMutex);
+        if (active == dialog) logger.error(tr("settings.open_failed", error));
     }
     winrt::uninit_apartment();
+}
+
+void waitForDialog(std::jthread& worker) {
+    if (!worker.joinable()) return;
+    // 创建或销毁有所有者的窗口时，系统可能同步向游戏窗口发送消息。
+    HANDLE thread = worker.native_handle();
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    worker.join();
 }
 } // namespace
 
@@ -143,6 +157,7 @@ void openLobbySettings() {
     GetWindowThreadProcessId(owner, &process);
     if (!owner || process != GetCurrentProcessId()) return;
     ll::thread::ClientThreadExecutor::getDefault().execute([owner] {
+        std::jthread previous;
         std::lock_guard lock(dialogMutex);
         if (!enabled) return;
         if (active) {
@@ -150,16 +165,19 @@ void openLobbySettings() {
             return;
         }
         auto dialog = std::make_shared<SettingsDialog>(SettingsDialog{config.signalingUrl, config.autoConnect});
-        active      = dialog;
-        std::thread([owner, dialog] {
+        // active 在工作线程收尾时才清空，上一条线程在释放锁后回收。
+        previous = std::move(dialogThread);
+        dialogThread = std::jthread([owner, dialog] {
             try {
                 runDialog(owner, dialog);
             } catch (winrt::hresult_error const& e) {
-                logger.error(tr("settings.open_failed", e.code().value));
+                std::lock_guard lock(dialogMutex);
+                if (dialog == active) logger.error(tr("settings.open_failed", e.code().value));
             }
             std::lock_guard lock(dialogMutex);
             if (dialog == active) active.reset();
-        }).detach();
+        });
+        active = dialog;
     });
 }
 
@@ -178,13 +196,16 @@ void enableLobbySettings() {
 
 void disableLobbySettings() {
     ll::event::ListenerPtr listener;
+    std::jthread worker;
     {
         std::lock_guard lock(dialogMutex);
         enabled  = false;
         listener = std::move(hotkey);
         if (active && active->window) PostMessageW(active->window, WM_CLOSE, 0, 0);
         active.reset();
+        worker = std::move(dialogThread);
     }
     if (listener) ll::event::EventBus::getInstance().removeListener(listener);
+    waitForDialog(worker);
 }
 } // namespace bedlink::ui

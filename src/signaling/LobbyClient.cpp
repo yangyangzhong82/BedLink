@@ -64,6 +64,7 @@ using namespace std::chrono_literals;
 // 由大厅互斥锁保护，只保留可展示给玩家的本地化键。
 std::string_view lastErrorKey;
 
+std::atomic_bool guestJoined{false};
 std::atomic_bool guestExited{false};
 std::atomic<ClientInstance*> guestClient{nullptr};
 
@@ -214,6 +215,7 @@ struct Lobby {
         if (host && publication) setPublished(false);
         directWindows.clear();
         guestClient = nullptr;
+        grantEnd = {};
         joinSubmitted = false;
         lastJoinScreen.clear();
         worldJoin.reset();
@@ -513,6 +515,7 @@ struct Lobby {
                 auto ws = weak.lock();
                 return ws && ws->send(frame("room.bind_guest", {{"roomId", id}, {"guestNetherNetId", actualId}}, "bind_guest"));
             });
+            guestJoined = false;
             guestExited = false;
             joinCancelled = join.cancelled;
             worldJoin = std::move(join);
@@ -640,6 +643,16 @@ struct Lobby {
                 syncWorld(now);
             }
         }
+        if (joinCancelled && grantEnd != Clock::time_point{} && now >= grantEnd) {
+            grantEnd = {};
+            // 进世界后只撤销信令路由，保留大厅成员身份。
+            if (guestJoined.load()) {
+                router.clearJoinTarget();
+            } else if (pending.empty() && !*joinCancelled && !guestExited.load()) {
+                setError("lobby.grant_expired");
+                *joinCancelled = true;
+            }
+        }
         // 有未完成请求时保留退出通知，直到当前尝试可以离房。
         if (joinCancelled && pending.empty() && (*joinCancelled || guestExited.load())) {
             diag::event("join_cleanup cancelled={} exit_event={} submitted={}",
@@ -670,10 +683,6 @@ struct Lobby {
             }
             );
             nextPing = now + heartbeat;
-        }
-        if (!room.empty() && !host && grantEnd != Clock::time_point{} && now >= grantEnd) {
-            router.clearJoinTarget();
-            grantEnd = {};
         }
         if (pending == "leave") directWindows.clear();
         for (auto it = directWindows.begin(); it != directWindows.end();) {
@@ -1061,7 +1070,9 @@ void enableLobby() {
         if (guestClient.load() == &event.self()) diag::write("client_start_join_level");
     });
     joinLevelListener = bus.emplaceListener<ll::event::ClientJoinLevelEvent>([](auto& event) {
-        if (guestClient.load() == &event.self()) diag::write("client_join_level");
+        if (guestClient.load() != &event.self()) return;
+        guestJoined = true;
+        diag::write("client_join_level");
     });
     auto guestEnded = [](auto& event, std::string_view stage) {
         // 退出时实例可能正在析构，只比对发起入房的客户端地址。

@@ -8,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace bedlink::signaling {
 namespace {
@@ -21,7 +22,8 @@ struct Frames {
     std::deque<std::string> incoming;
     std::deque<std::string> outgoing;
     size_t                  incomingBytes = 0;
-    DataWriter              writer{nullptr};
+    DataWriter               writer{nullptr};
+    DataWriterStoreOperation storing{nullptr};
     bool                    writing = false;
     Clock::time_point       writeDeadline;
     bool                    closed = false;
@@ -40,23 +42,37 @@ struct Frames {
         try {
             co_await winrt::resume_background();
             for (;;) {
+                DataWriter writer{nullptr};
                 std::string message;
                 {
                     std::lock_guard lock(queue->mutex);
+                    queue->storing = nullptr;
                     if (queue->closed || queue->outgoing.empty()) {
                         queue->writing = false;
                         co_return;
                     }
+                    writer = queue->writer;
                     message = std::move(queue->outgoing.front());
                     queue->outgoing.pop_front();
                     queue->writeDeadline = Clock::now() + std::chrono::seconds(5);
                 }
                 auto* bytes = reinterpret_cast<uint8_t const*>(message.data());
-                queue->writer.WriteBytes({bytes, bytes + message.size()});
-                co_await queue->writer.StoreAsync();
+                writer.WriteBytes({bytes, bytes + message.size()});
+                auto operation = writer.StoreAsync();
+                bool closed;
+                {
+                    std::lock_guard lock(queue->mutex);
+                    // 关闭可能发生在出队和登记写操作之间，取消始终在锁外执行。
+                    closed = queue->closed;
+                    if (!closed) queue->storing = operation;
+                }
+                if (closed) operation.Cancel();
+                co_await operation;
             }
-        } catch (winrt::hresult_error const&) {
+        } catch (...) {
             std::lock_guard lock(queue->mutex);
+            queue->storing = nullptr;
+            queue->writing = false;
             queue->closed = true;
         }
     }
@@ -67,6 +83,8 @@ struct WsClient::Impl {
     MessageWebSocket         socket;
     std::shared_ptr<Frames>  frames = std::make_shared<Frames>();
     IAsyncAction             connecting{nullptr};
+    winrt::event_token       receivedToken{};
+    winrt::event_token       closedToken{};
     Clock::time_point        deadline;
     bool                     isConnected = false;
 
@@ -77,8 +95,9 @@ struct WsClient::Impl {
         }
         socket.Control().MessageType(SocketMessageType::Utf8);
         socket.Control().MaxMessageSize(1024 * 1024);
-        socket.MessageReceived([queue = frames](auto const&, MessageWebSocketMessageReceivedEventArgs const& args) {
+        receivedToken = socket.MessageReceived([queue = frames](auto const&, MessageWebSocketMessageReceivedEventArgs const& args) {
             std::lock_guard lock(queue->mutex);
+            if (queue->closed) return;
             try {
                 if (args.MessageType() != SocketMessageType::Utf8 || queue->incoming.size() >= 512) {
                     queue->closed = true;
@@ -99,7 +118,7 @@ struct WsClient::Impl {
                 queue->closed = true;
             }
         });
-        socket.Closed([queue = frames](auto const&, WebSocketClosedEventArgs const& args) {
+        closedToken = socket.Closed([queue = frames](auto const&, WebSocketClosedEventArgs const& args) {
             std::lock_guard lock(queue->mutex);
             if (queue->closed) return;
             auto code = args.Code();
@@ -112,10 +131,20 @@ struct WsClient::Impl {
     }
 
     ~Impl() {
+        DataWriterStoreOperation storing{nullptr};
         {
             std::lock_guard lock(frames->mutex);
             frames->closed = true;
+            storing = std::exchange(frames->storing, nullptr);
         }
+        socket.MessageReceived(receivedToken);
+        socket.Closed(closedToken);
+        try {
+            if (connecting) connecting.Cancel();
+        } catch (winrt::hresult_error const&) {}
+        try {
+            if (storing) storing.Cancel();
+        } catch (winrt::hresult_error const&) {}
         try {
             socket.Close();
         } catch (winrt::hresult_error const&) {}
