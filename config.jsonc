@@ -20,6 +20,9 @@
     // 断线自动重连基础间隔（毫秒，采用指数退避，上限 30s）。
     "reconnectBaseMs": 2000,
 
+    // 新建房间或加入世界时的连接策略：auto、preferDirect、preferRelay、relayOnly。
+    "connectionStrategy": "auto",
+
     // 打开/关闭大厅界面热键（Windows VK 码，默认 119 = 0x77 = F8）。
     "toggleHotkeyVk": 119,
 

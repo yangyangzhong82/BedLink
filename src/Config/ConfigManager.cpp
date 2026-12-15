@@ -302,11 +302,11 @@ struct SettingsStream : rapidjson::InsituStringStream {
     using rapidjson::InsituStringStream::GenericInsituStringStream;
 };
 struct LobbyFields : rapidjson::BaseReaderHandler<rapidjson::UTF8<>, LobbyFields> {
-    struct Edit { size_t start, end; bool isUrl; };
+    struct Edit { size_t start, end; std::string_view field; };
     rapidjson::InsituStringStream& stream;
     char const* begin;
     int depth = 0;
-    bool hasMembers = false, foundUrl = false, foundAuto = false;
+    bool hasMembers = false, foundUrl = false, foundAuto = false, foundStrategy = false;
     std::string_view key;
     std::vector<Edit> edits;
 
@@ -323,15 +323,16 @@ struct LobbyFields : rapidjson::BaseReaderHandler<rapidjson::UTF8<>, LobbyFields
         return true;
     }
     bool String(char const* value, rapidjson::SizeType, bool) {
-        if (depth == 1 && key == "signalingUrl") {
-            edits.push_back({static_cast<size_t>(value - begin - 1), stream.Tell(), true});
-            foundUrl = true;
+        if (depth == 1 && (key == "signalingUrl" || key == "connectionStrategy")) {
+            edits.push_back({static_cast<size_t>(value - begin - 1), stream.Tell(), key});
+            if (key == "signalingUrl") foundUrl = true;
+            else foundStrategy = true;
         }
         return true;
     }
     bool Bool(bool value) {
         if (depth == 1 && key == "autoConnect") {
-            edits.push_back({stream.Tell() - (value ? 4u : 5u), stream.Tell(), false});
+            edits.push_back({stream.Tell() - (value ? 4u : 5u), stream.Tell(), key});
             foundAuto = true;
         }
         return true;
@@ -348,7 +349,7 @@ bool ConfigManager::save() {
     }
 }
 
-bool ConfigManager::saveLobbySettings(std::string const& url, bool autoConnect) {
+bool ConfigManager::saveLobbySettings(std::string const& url, bool autoConnect, std::string const& strategy) {
     std::ifstream in(mConfigPath, std::ios::binary);
     if (!in) return false;
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -363,6 +364,7 @@ bool ConfigManager::saveLobbySettings(std::string const& url, bool autoConnect) 
     if (!reader.Parse<rapidjson::kParseInsituFlag | rapidjson::kParseCommentsFlag>(stream, fields)) return false;
 
     auto encodedUrl = nlohmann::json(url).dump();
+    auto encodedStrategy = nlohmann::json(strategy).dump();
     std::string encodedAuto = autoConnect ? "true" : "false";
     std::string missing;
     if (!fields.foundUrl) missing += "\"signalingUrl\": " + encodedUrl;
@@ -370,13 +372,20 @@ bool ConfigManager::saveLobbySettings(std::string const& url, bool autoConnect) 
         if (!missing.empty()) missing += ", ";
         missing += "\"autoConnect\": " + encodedAuto;
     }
+    if (!fields.foundStrategy) {
+        if (!missing.empty()) missing += ", ";
+        missing += "\"connectionStrategy\": " + encodedStrategy;
+    }
     if (!missing.empty()) content.insert(range->closeBrace, (fields.hasMembers ? ", " : "") + missing);
     for (auto it = fields.edits.rbegin(); it != fields.edits.rend(); ++it) {
-        content.replace(bom + it->start, it->end - it->start, it->isUrl ? encodedUrl : encodedAuto);
+        auto const& value = it->field == "autoConnect" ? encodedAuto
+                          : it->field == "connectionStrategy" ? encodedStrategy : encodedUrl;
+        content.replace(bom + it->start, it->end - it->start, value);
     }
     if (!writeConfig(mConfigPath, content)) return false;
     mConfig->signalingUrl = url;
     mConfig->autoConnect = autoConnect;
+    mConfig->connectionStrategy = strategy;
     return true;
 }
 

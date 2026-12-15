@@ -2,6 +2,7 @@
 
 #include "mod/Global.h"
 #include "network/SignalingRouter.h"
+#include "signaling/LobbyClient.h"
 
 #include "mod/HookDiagnostics.h"
 #include "ll/api/service/Bedrock.h"
@@ -316,6 +317,7 @@ LL_TYPE_INSTANCE_HOOK(
     diag::event("guest_connect_enter guest={} host={}", *local, *host);
     if (!router.bindGuestTransport(*local, *host, this->mTransport.get())) {
         diag::write("guest_transport_bind_failed");
+        signaling::notifyGuestConnectFailed(*host);
         return false;
     }
 
@@ -324,6 +326,7 @@ LL_TYPE_INSTANCE_HOOK(
     connection.mDisableTrickleIce = false;
     bool hasIdentityGenerator = static_cast<bool>(identity);
     bool result = origin(connection, backup, std::move(identity));
+    if (!result) signaling::notifyGuestConnectFailed(*host);
     diag::event("guest_connect guest={} host={} started={}", *local, *host, result);
     logger.info(tr("network.connect_result", result, hasIdentityGenerator, primary.mDisableTrickleIce));
     return result;

@@ -71,6 +71,13 @@ std::string loadScript(std::string const& path) {
           "configure",
           "connect",
           "cancel_connect",
+          "cancel_join",
+          "strategy",
+          "strategy_auto",
+          "strategy_preferDirect",
+          "strategy_preferRelay",
+          "strategy_relayOnly",
+          "diag_detached",
           "retry_now",
           "disconnect",
           "create_room",
@@ -309,7 +316,8 @@ void updateLobbyPage() {
             auto url = args.at("address").get<std::string>();
             if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url))))
                 message = tr("settings.invalid");
-            else if (!(saved = signaling::applyLobbySettings(url, args.at("automatic").get<bool>()))) {
+            else if (!(saved = signaling::applyLobbySettings(
+                         url, args.at("automatic").get<bool>(), args.value("strategy", std::string{})))) {
                 message = tr("settings.save_failed");
             } else message = tr("page.saved");
         } else {

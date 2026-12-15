@@ -92,6 +92,7 @@ const bedlinkPage = (() => {
         });
     }
 
+    const strategies = ["auto", "preferDirect", "preferRelay", "relayOnly"];
     function Panel({ close, react, settingsOnly = false }) {
         const t = react;
         const h = t.createElement;
@@ -101,6 +102,7 @@ const bedlinkPage = (() => {
         const [selectedId, setSelectedId] = t.useState("");
         const [address, setAddress] = t.useState("");
         const [automatic, setAutomatic] = t.useState(false);
+        const [strategy, setStrategy] = t.useState("auto");
         const [notice, setNotice] = t.useState("");
         const [busy, setBusy] = t.useState(false);
         const pending = t.useRef("");
@@ -122,6 +124,7 @@ const bedlinkPage = (() => {
                         settingsInitialized.current = true;
                         setAddress(next.address);
                         setAutomatic(next.autoConnect);
+                        setStrategy(next.strategy || "auto");
                     }
                     if (pending.current && next.result && next.result.id === pending.current) {
                         pending.current = "";
@@ -151,7 +154,7 @@ const bedlinkPage = (() => {
         }, []);
 
         async function act(kind, args) {
-            if (pending.current) return;
+            if (pending.current && kind !== "cancel_join") return;
             joiningRoom.current = kind === "join" ? args.room : "";
             const id = String(Date.now()) + "-" + (++serial);
             pending.current = id;
@@ -160,7 +163,7 @@ const bedlinkPage = (() => {
             try {
                 await request(Object.assign({ kind, id }, args));
             } catch (error) {
-                if (!mounted.current) return;
+                if (!mounted.current || pending.current !== id) return;
                 joiningRoom.current = "";
                 pending.current = "";
                 setBusy(false);
@@ -172,6 +175,7 @@ const bedlinkPage = (() => {
             if (!state) return;
             setAddress(state.address);
             setAutomatic(state.autoConnect);
+            setStrategy(state.strategy || "auto");
             setNotice("");
             setSettings(true);
         }
@@ -263,11 +267,14 @@ const bedlinkPage = (() => {
             const status = state ? state.retryMessage || labels[state.status] : labels.loading;
             const color = online ? "#86d562" : !state || state.status === "offline" ? "#b1b2b5" : "#ffda79";
             const ping = online && Number.isFinite(state.lobbyRttMs) && state.lobbyRttMs >= 0 ? rtt(state.lobbyRttMs) : "";
-            const action = !showSettings && !selectedId && connectionAction;
+            const joining = joiningRoom.current || (state && state.joiningRoom);
+            const action = !joining && !showSettings && !selectedId && connectionAction;
             return h("div", { style: { ...row, flexWrap: "wrap", marginBottom: "0.8rem" } },
                 h("div", { style: { ...row, ...grow, flexBasis: "20rem", padding: "0.8rem 0" } },
                     h("div", { style: { width: "1rem", height: "1rem", backgroundColor: color, marginRight: "0.8rem" } }),
                     h("div", { style: { ...grow, color } }, status + (ping ? "    " + ping : ""))),
+                joining ? h("div", { style: { ...actionWidth, marginRight: "0.8rem" } },
+                    button(labels.cancel_join, () => act("cancel_join", { room: joining }), busy && !joiningRoom.current)) : null,
                 action ? h("div", { style: { ...actionWidth, marginRight: "0.8rem" } },
                     button(action[0], () => act(action[1]), busy, online ? "secondary" : "primary")) : null,
                 !selectedId ? h("div", { style: actionWidth }, button(labels.diagnostics, () => {
@@ -281,7 +288,11 @@ const bedlinkPage = (() => {
                     h("div", { style: grow }, labels.auto),
                     h("div", { style: { width: "10rem", flexShrink: 0 } },
                         button(automatic ? labels.on : labels.off, () => setAutomatic(!automatic), busy))), gap(),
-                button(labels.apply, () => act("save", { address, automatic }), busy, "primary"));
+                h("div", { style: row },
+                    h("div", { style: grow }, labels.strategy),
+                    h("div", { style: actionWidth }, button(labels["strategy_" + strategy],
+                        () => setStrategy(strategies[(strategies.indexOf(strategy) + 1) % strategies.length]), busy))), gap(),
+                button(labels.apply, () => act("save", { address, automatic, strategy }), busy, "primary"));
         }
 
         const view = diagnostics ? "diagnostics" : showSettings ? "settings" : selectedId ? "details" : "rooms";

@@ -20,6 +20,7 @@ struct Config {
     bool             autoConnect              = true;
     // 断线重连基础间隔（毫秒），指数退避上限 30s
     int              reconnectBaseMs          = 2000;
+    std::string      connectionStrategy       = "auto";
     // 大厅界面开关热键（Windows VK 码，0x77 = F8）
     int              toggleHotkeyVk           = 0x77;
     // 房主默认最大人数与区域标签

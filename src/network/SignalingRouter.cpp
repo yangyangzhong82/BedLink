@@ -374,7 +374,7 @@ void SignalingRouter::clearJoinTarget() {
     updateFallback(previous);
 }
 
-void SignalingRouter::clearRoutes() {
+void SignalingRouter::clearRoutes(bool preserveTransport) {
     {
         std::unique_lock lock(mRouteMutex);
         mPublishedSession = 0;
@@ -384,6 +384,8 @@ void SignalingRouter::clearRoutes() {
         mBindGuest = {};
         mRelayConfigs.clear();
     }
+    // 大厅掉线时立即撤销授权，已建立的游戏连接沿用当前传输配置。
+    if (preserveTransport) return;
     for (auto& binding : liveBindings()) {
         restoreNativeRelayConfig(binding);
         updateFallback(binding);

@@ -1,4 +1,5 @@
 #include "signaling/LobbyClient.h"
+#include "signaling/ConnectionStrategy.h"
 
 #include "Config/ConfigManager.h"
 #include "ui/LobbyCommandForm.h"
@@ -66,6 +67,7 @@ std::string_view lastErrorKey;
 
 std::atomic_bool guestJoined{false};
 std::atomic_bool guestExited{false};
+std::atomic_bool guestFailed{false};
 std::atomic<ClientInstance*> guestClient{nullptr};
 
 // 广播更新是异步的，收到客机申请时再读取 Xbox 管理器当前的加入策略。
@@ -134,6 +136,7 @@ std::string frame(std::string_view type, Json payload, std::string_view request 
 
 std::string_view lobbyErrorKey(std::string_view code, std::string_view detail, std::string_view request, bool host) {
     if (code == "ROOM_FULL") return "lobby.room_full";
+    if (code == "TURN_REQUIRED") return "lobby.turn_required";
     if (code == "PEER_OFFLINE" || (code == "ROOM_NOT_FOUND" && detail == "Host disconnected")) {
         return host ? "lobby.guest_offline" : "lobby.host_offline";
     }
@@ -163,18 +166,12 @@ struct Publication {
     std::string name, lastRoom;
 };
 
-// 只暂存单独发来的 Trickle ICE 中继候选，原版 SDP 和直连候选始终立即交付。
-struct DirectWindow {
-    struct Candidate {
-        std::string data, messageId;
-    };
-    Clock::time_point      until;
-    std::vector<Candidate> relays;
-};
-
 struct Lobby {
     network::SignalingRouter&                      router = network::SignalingRouter::getInstance();
-    std::map<uint64_t, DirectWindow>               directWindows;
+    std::map<uint64_t, CandidateWindow>            candidateWindows;
+    ConnectionStrategy                            strategy = ConnectionStrategy::Auto;
+    bool                                          detachedGuest = false;
+    uint64_t                                      detachedHostSession = 0;
     std::shared_ptr<WsClient>                      socket;
     std::map<std::string, Json>                    rooms;
     std::vector<std::string>                       stunServers;
@@ -211,10 +208,11 @@ struct Lobby {
         network::setPublicBroadcast(publication->session, published);
     }
 
-    void clearRoom() {
+    void clearRoom(bool keepGame = false) {
         if (host && publication) setPublished(false);
-        directWindows.clear();
-        guestClient = nullptr;
+        candidateWindows.clear();
+        if (keepGame && !host && joinCancelled && guestJoined && !guestExited) detachedGuest = true;
+        if (!detachedGuest) guestClient = nullptr;
         grantEnd = {};
         joinSubmitted = false;
         lastJoinScreen.clear();
@@ -227,7 +225,7 @@ struct Lobby {
             diag::event("room_leave role={} local={}", host ? "host" : "guest", localId);
             if (!host) diag::guestAttempt = 0;
             router.setOutboundSink({});
-            router.clearRoutes();
+            router.clearRoutes(detachedGuest || detachedHostSession != 0);
         }
         room.clear();
         pending.clear();
@@ -243,8 +241,18 @@ struct Lobby {
         hasTurnConfig = false;
     }
 
-    void disconnect() {
-        clearRoom();
+    void finishDetachedGame() {
+        if (detachedGuest) {
+            detachedGuest = false;
+            guestClient = nullptr;
+        }
+        detachedHostSession = 0;
+        router.clearRoutes();
+    }
+
+    void disconnect(bool keepGame = false) {
+        if (!keepGame && (detachedGuest || detachedHostSession)) finishDetachedGame();
+        clearRoom(keepGame);
         socket.reset();
         rooms.clear();
         stunServers.clear();
@@ -267,7 +275,9 @@ struct Lobby {
     }
 
     void publishWorld(std::string const& name, network::WorldAnnouncement world) {
+        strategy = parseStrategy(config.connectionStrategy);
         send("room.create", {{"hostNetherNetId", localId}, {"roomName", name},
+                             {"relayOnly", strategy == ConnectionStrategy::RelayOnly},
                              {"hostName", lobbyPlayerName()}, {"worldName", world.name}, {"gameMode", world.mode},
                              {"currentPlayers", world.players}, {"playerNames", world.playerNames},
                              {"region", config.defaultRegion}, {"maxPlayers", world.capacity}}, "create");
@@ -347,12 +357,13 @@ struct Lobby {
         host = asHost;
         pending.clear();
         requestedRoom.clear();
-        router.setOutboundSink([weak  = std::weak_ptr(socket),
-                                id    = room,
+        router.setOutboundSink([weak = std::weak_ptr(socket), id = room, relayOnly = strategy == ConnectionStrategy::RelayOnly,
                                 asHost, local = localId](uint64_t from, uint64_t to, std::string const& data) {
             static std::atomic<uint64_t> sequence{0};
             auto                         ws = weak.lock();
             if (!ws || (asHost && from != local) || data.empty() || data.size() > 65536) return false;
+            std::string signal = data;
+            if (relayOnly && !keepRelayCandidates(signal)) return true;
             return ws->send(frame(
                 "signal.send",
                 {
@@ -360,7 +371,7 @@ struct Lobby {
                     {"from",      from                      },
                     {"to",        to                        },
                     {"messageId", std::to_string(++sequence)},
-                    {"data",      data                      }
+                    {"data",      std::move(signal)         }
             }
             ));
         });
@@ -368,35 +379,41 @@ struct Lobby {
         logger.info(tr("lobby.room", room));
     }
 
-    void releaseRelays(uint64_t peer) {
-        auto window = directWindows.extract(peer);
+    void releaseCandidates(uint64_t peer) {
+        auto window = candidateWindows.extract(peer);
         if (window.empty()) return;
-        for (auto const& candidate : window.mapped().relays) {
+        for (auto const& candidate : window.mapped().deferred) {
             router.deliver(peer, localId, candidate.data, candidate.messageId);
         }
     }
 
-    void receiveSignal(uint64_t peer, std::string const& data, std::string const& messageId) {
+    void receiveSignal(uint64_t peer, std::string data, std::string const& messageId) {
+        if (strategy == ConnectionStrategy::RelayOnly && !keepRelayCandidates(data)) return;
         if (data.starts_with("CONNECTREQUEST ") || data.starts_with("CONNECTRESPONSE ")) {
-            // 从收到对端握手开始计时，避免把进度页加载时间算进直连窗口。
-            directWindows.erase(peer);
-            if (router.deliver(peer, localId, data, messageId)) {
-                directWindows.emplace(peer, DirectWindow{Clock::now() + 500ms, {}});
+            candidateWindows.erase(peer);
+            if (!router.deliver(peer, localId, data, messageId)) {
+                if (!host && !guestJoined) guestFailed = true;
+            } else if (strategy != ConnectionStrategy::RelayOnly) {
+                bool preferRelay = strategy == ConnectionStrategy::PreferRelay && hasTurnConfig;
+                auto delay = strategy == ConnectionStrategy::PreferDirect ? 1500ms : 500ms;
+                candidateWindows.emplace(peer, CandidateWindow{Clock::now() + delay, !preferRelay, {}});
             }
             return;
         }
-        if (data.starts_with("CONNECTERROR ")) directWindows.erase(peer);
-        if (data.starts_with("CANDIDATEADD ") && data.find(" typ relay") != std::string::npos) {
-            auto it = directWindows.find(peer);
-            if (it != directWindows.end()) {
+        if (data.starts_with("CONNECTERROR ")) {
+            candidateWindows.erase(peer);
+            if (!host && !guestJoined) guestFailed = true;
+        }
+        if (data.starts_with("CANDIDATEADD ")) {
+            auto it = candidateWindows.find(peer);
+            if (it != candidateWindows.end() && relayCandidate(data) == it->second.delayRelay) {
                 auto& window = it->second;
-                // 每个对端单独限量。超限即提前放行，保留中继的到达顺序。
-                if (Clock::now() < window.until && window.relays.size() < 16 && data.size() <= 2048
+                if (Clock::now() < window.until && window.deferred.size() < 16 && data.size() <= 2048
                     && messageId.size() <= 128) {
-                    window.relays.push_back({data, messageId});
+                    window.deferred.push_back({std::move(data), messageId});
                     return;
                 }
-                releaseRelays(peer);
+                releaseCandidates(peer);
             }
         }
         router.deliver(peer, localId, data, messageId);
@@ -419,7 +436,13 @@ struct Lobby {
                 if (req == updateRequest) retryWorldUpdate(key);
                 return;
             }
-            if (req == "bind_guest" && joinCancelled) {
+            if (pending == "leave" && req == "join") return;
+            if (req == "leave" && pending == req && !host) {
+                if (code != "ROOM_NOT_FOUND") throw LobbyError(key, code);
+                clearRoom();
+                return;
+            }
+            if (joinCancelled && !guestJoined && (req == "bind_guest" || code == "SIGNAL_UNAUTHORIZED" || code == "PEER_OFFLINE")) {
                 setError(key);
                 *joinCancelled = true;
             } else if (!joinCancelled || !*joinCancelled) {
@@ -482,7 +505,7 @@ struct Lobby {
                         bool hostOffline = p.value("reason", std::string{}) == "host_offline";
                         setError(hostOffline ? "lobby.host_offline" : "lobby.room_not_found");
                     }
-                    clearRoom();
+                    clearRoom(true);
                 }
             } else if (p.at("op") == "upsert") {
                 auto const& item = p.at("room");
@@ -490,6 +513,7 @@ struct Lobby {
                 if (item.at("roomId").get<std::string>() == id) rooms[id] = item;
             }
         } else if (type == "room.created" && req == "create" && pending == req) {
+            detachedHostSession = 0;
             enterRoom(p.at("roomId").get<std::string>(), true);
             setPublished(true);
             if (!publication->lastRoom.empty() && publication->lastRoom != room) {
@@ -508,6 +532,15 @@ struct Lobby {
             static uint64_t nextAttempt = 0;
             diag::guestAttempt = ++nextAttempt;
             enterRoom(requestedRoom, false);
+            guestJoined = false;
+            guestExited = false;
+            guestFailed = false;
+            joinCancelled = join.cancelled;
+            if (strategy == ConnectionStrategy::RelayOnly && !hasTurnConfig) {
+                setError("lobby.turn_required");
+                *joinCancelled = true;
+                return;
+            }
             grantEnd = Clock::now() + ttl;
             router.applyRelayConfig(localId, std::move(relays));
             diag::event("join_approved guest={} host={} ttl={}", localId, peer, ttl.count());
@@ -515,9 +548,6 @@ struct Lobby {
                 auto ws = weak.lock();
                 return ws && ws->send(frame("room.bind_guest", {{"roomId", id}, {"guestNetherNetId", actualId}}, "bind_guest"));
             });
-            guestJoined = false;
-            guestExited = false;
-            joinCancelled = join.cancelled;
             worldJoin = std::move(join);
         } else if (!room.empty() && p.value("roomId", std::string{}) == room) {
             if (type == "room.updated" && host && inFlight && req == updateRequest) {
@@ -528,19 +558,24 @@ struct Lobby {
             } else if (type == "room.guest_bound" && !host) {
                 auto previous = localId;
                 localId = p.at("guestNetherNetId").get<uint64_t>();
-                if (previous != localId) directWindows.clear();
+                if (previous != localId) candidateWindows.clear();
                 diag::event("guest_bound old={} new={}", previous, localId);
                 logger.info(tr("lobby.bind_confirmed", localId));
             } else if (type == "room.peer_authorized" && host) {
                 auto ttl = std::chrono::seconds(std::clamp(p.at("ttlSec").get<int>(), 1, 86400));
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
-                router.applyRelayConfig(localId, relayServers(p));
+                auto relays = relayServers(p);
+                if (strategy == ConnectionStrategy::RelayOnly && !hasTurnConfig) {
+                    setError("lobby.turn_required");
+                    return;
+                }
+                router.applyRelayConfig(localId, std::move(relays));
                 router.authorizeGuest(localId, guest, ttl);
                 diag::event("peer_authorized host={} guest={} ttl={}", localId, guest, ttl.count());
                 logger.info(tr("lobby.peer_authorized", guest, ttl.count(), xboxLobbyJoinability(), xboxBroadcastSetting()));
             } else if (type == "room.peer_left" && host) {
                 auto guest = p.at("guestNetherNetId").get<uint64_t>();
-                directWindows.erase(guest);
+                candidateWindows.erase(guest);
                 router.revokeGuest(localId, guest);
                 diag::event("peer_left host={} guest={}", localId, guest);
                 logger.info(tr("lobby.peer_left", guest));
@@ -551,8 +586,12 @@ struct Lobby {
                     p.at("messageId").get_ref<std::string const&>()
                 );
             } else if (type == "room.closed" || type == "room.left") {
-                if (type == "room.closed" && !host && pending != "leave") setError("lobby.room_not_found");
-                clearRoom();
+                if (!host && pending != "leave" && !guestExited) {
+                    if (p.value("reason", std::string{}) == "reservation_expired") setError("lobby.reservation_expired");
+                    else if (type == "room.closed") setError("lobby.room_not_found");
+                    else if (!guestJoined) setError("lobby.join_failed");
+                }
+                clearRoom(pending != "leave");
             }
         }
     }
@@ -577,6 +616,8 @@ struct Lobby {
     void tick() {
         auto now       = Clock::now();
         auto hosting   = network::getHostingNetworkId();
+        if ((detachedGuest && guestExited) || (detachedHostSession &&
+            (!publication || network::getHostingSession(localId) != detachedHostSession))) finishDetachedGame();
         auto transport = hosting ? hosting : router.uniqueLocalId();
         auto id        = transport.value_or(browseId);
         // 退档后沿用大厅身份。下次托管使用不同的 ID 时才重新登记。
@@ -643,6 +684,10 @@ struct Lobby {
                 syncWorld(now);
             }
         }
+        if (joinCancelled && guestFailed && !guestJoined && !*joinCancelled) {
+            setError("lobby.join_failed");
+            *joinCancelled = true;
+        }
         if (joinCancelled && grantEnd != Clock::time_point{} && now >= grantEnd) {
             grantEnd = {};
             // 进世界后只撤销信令路由，保留大厅成员身份。
@@ -684,17 +729,18 @@ struct Lobby {
             );
             nextPing = now + heartbeat;
         }
-        if (pending == "leave") directWindows.clear();
-        for (auto it = directWindows.begin(); it != directWindows.end();) {
+        if (pending == "leave") candidateWindows.clear();
+        for (auto it = candidateWindows.begin(); it != candidateWindows.end();) {
             auto current = it++;
-            if (now >= current->second.until) releaseRelays(current->first);
+            if (now >= current->second.until) releaseCandidates(current->first);
         }
     }
 
     void failed(std::string_view key, std::string const& reason) {
         // 只恢复已获确认且未主动关闭的发布，不复用旧房间的路由或客机授权。
+        if (host && publication && !publication->lastRoom.empty()) detachedHostSession = publication->session;
         auto previous = std::move(publication);
-        disconnect();
+        disconnect(true);
         if (previous && !previous->lastRoom.empty() && network::getHostingSession(localId) == previous->session) {
             publication = std::move(previous);
         }
@@ -751,7 +797,18 @@ void tickLobby(ClientInstance& client) {
             lock.unlock();
             logger.info(tr("lobby.join_world", join->worldName, join->hostId));
             diag::event("join_native_enter host={} entry=startExternalNetworkWorld", join->hostId);
-            join->start(client);
+            try {
+                join->start(client);
+            } catch (...) {
+                // 原版启动异常只结束本次申请，保留可用的大厅连接。
+                lock.lock();
+                if (lobby && lobby->joinCancelled == join->cancelled) {
+                    lobby->setError("lobby.join_failed");
+                    *join->cancelled = true;
+                    diag::write("join_native_start_failed");
+                }
+                return;
+            }
             lock.lock();
             bool current = lobby && lobby->joinCancelled == join->cancelled;
             if (current) lobby->joinSubmitted = !*join->cancelled && !guestExited.load();
@@ -810,6 +867,10 @@ LL_TYPE_INSTANCE_HOOK(
     bool joining = guestClient.load() == &this->mClient;
     if (joining || source.mType == NetworkIdentifier::Type::NetherNet) {
         diag::event("client_disconnect reason={} stage={} joining={}", static_cast<int>(reason), static_cast<int>(stage), joining);
+    }
+    if (joining && source.mType == NetworkIdentifier::Type::NetherNet) {
+        if (!guestJoined.load() && !guestExited.load()) guestFailed = true;
+        guestExited = true;
     }
     if ((joining && (denied || !this->mIsLoggedIn))
         || (denied && source.mType == NetworkIdentifier::Type::NetherNet)) {
@@ -874,15 +935,30 @@ std::string_view requestRoom(std::string_view command, std::string const& arg) t
     }
     auto& s = *lobby;
     bool hasRoom = !s.room.empty();
+    if ((command == "cancel_join" || command == "leave") && s.pending == "join") {
+        if (command == "cancel_join" && arg != s.requestedRoom) return "lobby.room_state";
+        // 同一连接按顺序处理申请和退房。晚到的批准不会进入原版加载流程。
+        s.send("room.leave", {{"roomId", s.requestedRoom}}, "leave");
+        s.room = std::exchange(s.requestedRoom, {});
+        s.awaitReply("leave");
+        return {};
+    }
+    if (command == "cancel_join") {
+        if (s.host || !s.joinCancelled || guestJoined || s.room != arg) return "lobby.room_state";
+        *s.joinCancelled = true;
+        return {};
+    }
     if (!s.pending.empty() || (command == "leave" && !hasRoom) || (command != "leave" && hasRoom)) {
         return "lobby.room_state";
     }
     if (command == "join") {
         auto client = ll::service::getClientInstance();
-        if (!client || client->getLocalPlayer()) return "lobby.join_from_menu";
+        if (s.detachedGuest || !client || client->getLocalPlayer()) return "lobby.join_from_menu";
+        s.strategy = parseStrategy(config.connectionStrategy);
         s.send(
             "room.join_request",
             {
+                {"relayOnly", s.strategy == ConnectionStrategy::RelayOnly},
                 {"roomId",           arg       },
                 {"guestNetherNetId", s.localId },
                 {"protocolVersion",  s.protocol}
@@ -948,6 +1024,10 @@ void registerCommands() {
 }
 } // namespace
 
+void notifyGuestConnectFailed(uint64_t hostId) {
+    if (!guestJoined && network::SignalingRouter::getInstance().isJoiningHost(hostId)) guestFailed = true;
+}
+
 std::string_view connectLobby() {
     std::lock_guard lock(mutex);
     if (!addressConfigured) return "page.unconfigured";
@@ -994,7 +1074,8 @@ nlohmann::json lobbyPageState() {
 
     std::string_view roomStatus = "diag_no_room";
     if (lobby) {
-        if (lobby->pending == "create") roomStatus = "creating_room";
+        if (lobby->detachedGuest) roomStatus = "diag_detached";
+        else if (lobby->pending == "create") roomStatus = "creating_room";
         else if (lobby->pending == "join") roomStatus = "diag_joining";
         else if (lobby->pending == "leave") roomStatus = "diag_leaving";
         else if (!lobby->room.empty()) roomStatus = lobby->host ? "room_active" : "diag_guest";
@@ -1007,6 +1088,8 @@ nlohmann::json lobbyPageState() {
     };
     return {{"rooms", std::move(rooms)}, {"room", lobby ? lobby->room : ""}, {"pending", lobby && !lobby->pending.empty()},
             {"host", lobby && lobby->host},
+            {"joiningRoom", lobby && lobby->pending == "join" ? lobby->requestedRoom : ""},
+            {"strategy", parseStrategy(config.connectionStrategy) == ConnectionStrategy::Auto ? "auto" : config.connectionStrategy},
             {"joinSubmitted", lobby && lobby->joinSubmitted && !guestExited.load() && lobby->pending.empty()},
             {"canCreate", blockedKey.empty()}, {"createBlockedReason", std::move(createBlockedReason)},
             {"publishNotice", lobby ? lobby->publishNotice : ""},
@@ -1025,7 +1108,7 @@ std::string lobbyPageAction(std::string const& action, std::string const& argume
         disconnectLobby();
         return {};
     }
-    if (action != "join" && action != "leave" && action != "create")
+    if (action != "join" && action != "cancel_join" && action != "leave" && action != "create")
         return std::string(tr("lobby.room_state"));
     if (action == "create" && argument.empty()) return std::string(tr("lobby.room_name_required"));
     auto error = requestRoom(action, argument);
@@ -1046,11 +1129,13 @@ bool validLobbyAddress(std::wstring const& address) {
     }
 }
 
-bool applyLobbySettings(std::string const& url, bool autoConnect) {
+bool applyLobbySettings(std::string const& url, bool autoConnect, std::string const& strategy) {
     std::lock_guard lock(mutex);
+    auto selected = strategy.empty() ? config.connectionStrategy : strategy;
+    if (parseStrategy(selected) == ConnectionStrategy::Auto) selected = "auto";
     bool addressChanged = url != config.signalingUrl;
-    if (addressChanged || autoConnect != config.autoConnect) {
-        if (!ConfigManager::getInstance().saveLobbySettings(url, autoConnect)) return false;
+    if (addressChanged || autoConnect != config.autoConnect || selected != config.connectionStrategy) {
+        if (!ConfigManager::getInstance().saveLobbySettings(url, autoConnect, selected)) return false;
     }
     addressConfigured = true;
     if (!lobby) {

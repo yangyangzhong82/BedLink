@@ -33,6 +33,7 @@ type room struct {
 	guests map[*client]time.Time
 	// 有世界人数上报时，仅未进世界的申请需要额外预留名额。
 	reported       bool
+	relayOnly      bool
 	reserved       map[*client]time.Time
 	updateTimer    *time.Timer
 	lastRTTPublish time.Time
@@ -175,6 +176,7 @@ func (h *Hub) create(c *client, req request) {
 		Region      string   `json:"region"`
 		Tags        []string `json:"tags"`
 		HostID      uint64   `json:"hostNetherNetId"`
+		RelayOnly   bool     `json:"relayOnly"`
 	}
 	if !decode(c, req, &p) {
 		return
@@ -185,6 +187,10 @@ func (h *Hub) create(c *client, req request) {
 			code = "HOST_ALREADY_ACTIVE"
 		}
 		c.fail(req.ReqID, code, "Leave the active room first")
+		return
+	}
+	if p.RelayOnly && h.turn == nil {
+		c.fail(req.ReqID, "TURN_REQUIRED", "Relay-only rooms require TURN")
 		return
 	}
 	if p.Password != "" {
@@ -215,7 +221,7 @@ func (h *Hub) create(c *client, req request) {
 			Version: c.Version, Protocol: c.Protocol, Capacity: p.Capacity, Region: p.Region, Tags: p.Tags,
 			HostLobbyRTT: c.lobbyRTT,
 		},
-		host: c, guests: make(map[*client]time.Time), lastRTTPublish: time.Now(),
+		host: c, relayOnly: p.RelayOnly, guests: make(map[*client]time.Time), lastRTTPublish: time.Now(),
 	}
 	if p.Players != nil {
 		r.reported = true
@@ -291,15 +297,16 @@ func (h *Hub) removeGuest(r *room, guest *client, reason string) {
 	delete(r.guests, guest)
 	delete(r.reserved, guest)
 	guest.logger.Info("room left", "network_id", guest.NetworkID, "room_id", r.info.ID, "reason", reason)
-	guest.send("room.left", "", fields{"roomId": r.info.ID})
+	guest.send("room.left", "", fields{"roomId": r.info.ID, "reason": reason})
 	r.host.send("room.peer_left", "", fields{"roomId": r.info.ID, "guestNetherNetId": guest.NetworkID})
 }
 
 func (h *Hub) join(c *client, req request) {
 	var p struct {
-		RoomID   string `json:"roomId"`
-		GuestID  uint64 `json:"guestNetherNetId"`
-		Protocol int    `json:"protocolVersion"`
+		RoomID    string `json:"roomId"`
+		GuestID   uint64 `json:"guestNetherNetId"`
+		Protocol  int    `json:"protocolVersion"`
+		RelayOnly bool   `json:"relayOnly"`
 	}
 	if !decode(c, req, &p) {
 		return
@@ -317,23 +324,40 @@ func (h *Hub) join(c *client, req request) {
 	case c.room == nil && r.info.State == "full":
 		c.fail(req.ReqID, "ROOM_FULL", "Room is full")
 	default:
-		ttl := int(grantTTL.Seconds())
+		now := time.Now()
+		deadline := now.Add(grantTTL)
+		// 重复申请不能延长仍在等待进世界的名额或授权。
+		if reserved, ok := r.reserved[c]; ok {
+			if !now.Before(reserved) {
+				h.removeGuest(r, c, "reservation_expired")
+				h.publish(r)
+				c.fail(req.ReqID, "SIGNAL_UNAUTHORIZED", "Room signaling grant expired")
+				return
+			}
+			deadline = r.guests[c]
+		}
+		hostICE, guestICE := h.iceServers(r.host), h.iceServers(c)
+		// 仅中继会过滤两端的直连候选。签发配额耗尽时不占用名额。
+		if (p.RelayOnly || r.relayOnly) && (len(hostICE) <= len(h.ice) || len(guestICE) <= len(h.ice)) {
+			c.fail(req.ReqID, "TURN_REQUIRED", "TURN is unavailable for this connection")
+			return
+		}
+		ttl := int((deadline.Sub(now) + time.Second - 1) / time.Second)
 		if !r.host.send("room.peer_authorized", "", fields{
-			"roomId": r.info.ID, "guestNetherNetId": c.NetworkID, "guestName": c.Name, "iceServers": h.iceServers(r.host), "ttlSec": ttl,
+			"roomId": r.info.ID, "guestNetherNetId": c.NetworkID, "guestName": c.Name, "iceServers": hostICE, "ttlSec": ttl,
 		}) {
 			c.fail(req.ReqID, "ROOM_NOT_FOUND", "Host disconnected")
 			return
 		}
 		newMember := c.room == nil
 		c.room = r
-		now := time.Now()
-		r.guests[c] = now.Add(grantTTL)
+		r.guests[c] = deadline
 		if r.reported && newMember {
 			r.reserved[c] = now.Add(reservationTTL)
 		}
 		c.send("room.join_approved", req.ReqID, fields{
 			"roomId": r.info.ID, "hostNetherNetId": r.host.NetworkID, "roomName": r.info.Name,
-			"worldName": r.info.World, "iceServers": h.iceServers(c), "ttlSec": ttl,
+			"worldName": r.info.World, "iceServers": guestICE, "ttlSec": ttl,
 		})
 		if newMember {
 			c.logger.Info("room joined", "network_id", c.NetworkID, "room_id", r.info.ID, "host_network_id", r.host.NetworkID)

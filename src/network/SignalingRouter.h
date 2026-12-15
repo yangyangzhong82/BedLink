@@ -65,7 +65,7 @@ public:
     void setJoinTarget(uint64_t localId, uint64_t hostId, BindGuest bind);
     bool bindGuestTransport(uint64_t localId, uint64_t hostId, TransportPtr& transport);
     void clearJoinTarget();
-    void clearRoutes();
+    void clearRoutes(bool preserveTransport = false);
     void reset();
 
     [[nodiscard]] bool hasActiveRoute(uint64_t localId) const;

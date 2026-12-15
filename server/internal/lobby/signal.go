@@ -1,6 +1,9 @@
 package lobby
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type signal struct {
 	RoomID    string `json:"roomId"`
@@ -32,13 +35,25 @@ func (h *Hub) signal(c *client, req request) {
 		c.fail(req.ReqID, "SIGNAL_UNAUTHORIZED", "Guests may only signal their host")
 		return
 	}
-	if !time.Now().Before(r.guests[guest]) {
+	now := time.Now()
+	reserved, waiting := r.reserved[guest]
+	if waiting && !now.Before(reserved) {
+		h.removeGuest(r, guest, "reservation_expired")
+		h.publish(r)
+		return
+	}
+	if !now.Before(r.guests[guest]) {
 		c.fail(req.ReqID, "SIGNAL_UNAUTHORIZED", "Room signaling grant expired")
 		return
 	}
 	if !to.send("signal.deliver", "", p) {
 		c.fail(req.ReqID, "PEER_OFFLINE", "Peer disconnected")
 		return
+	}
+	// 房主已回复握手，给资源包下载和世界加载留出剩余授权时间。
+	// 客机单方发包和普通心跳不续期。
+	if waiting && c == r.host && strings.HasPrefix(p.Data, "CONNECTRESPONSE ") {
+		r.reserved[guest] = r.guests[guest]
 	}
 	if req.ReqID != "" {
 		c.send("signal.sent", req.ReqID, fields{"roomId": p.RoomID, "messageId": p.MessageID})
