@@ -68,11 +68,13 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             HWND         edit = GetDlgItem(window, IDC_LOBBY_ADDRESS);
             std::wstring address(GetWindowTextLengthW(edit) + 1, L'\0');
             address.resize(GetWindowTextW(edit, address.data(), static_cast<int>(address.size())));
-            if (!signaling::validLobbyAddress(address)) {
+            auto url = signaling::resolveLobbyAddress(winrt::to_string(address));
+            if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url)))) {
                 setText(window, IDC_LOBBY_STATUS, "settings.invalid");
                 SetFocus(edit);
                 return TRUE;
             }
+            SetDlgItemTextW(window, IDC_LOBBY_ADDRESS, winrt::to_hstring(url).c_str());
             bool autoConnect = IsDlgButtonChecked(window, IDC_LOBBY_AUTOCONNECT) == BST_CHECKED;
             EnableWindow(GetDlgItem(window, IDOK), FALSE);
             std::shared_ptr<SettingsDialog> dialog;
@@ -82,7 +84,7 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 dialog = active;
             }
             ll::thread::ClientThreadExecutor::getDefault().execute(
-                [dialog, url = winrt::to_string(address), autoConnect] {
+                [dialog, url = std::move(url), autoConnect] {
                     std::lock_guard lock(dialogMutex);
                     if (dialog != active || !dialog->window) return;
                     bool ok = signaling::applyLobbySettings(url, autoConnect);

@@ -56,6 +56,8 @@ std::string loadScript(std::string const& path) {
           "back",
           "empty",
           "public_rooms",
+          "layout_grid",
+          "layout_list",
           "empty_hint",
           "join",
           "leave",
@@ -75,6 +77,7 @@ std::string loadScript(std::string const& path) {
           "strategy",
           "strategy_auto",
           "strategy_preferDirect",
+          "strategy_directOnly",
           "strategy_preferRelay",
           "strategy_relayOnly",
           "diag_detached",
@@ -313,7 +316,7 @@ void updateLobbyPage() {
     try {
         auto kind = args.at("kind").get<std::string>();
         if (kind == "save") {
-            auto url = args.at("address").get<std::string>();
+            auto url = signaling::resolveLobbyAddress(args.at("address").get<std::string>());
             if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url))))
                 message = tr("settings.invalid");
             else if (!(saved = signaling::applyLobbySettings(

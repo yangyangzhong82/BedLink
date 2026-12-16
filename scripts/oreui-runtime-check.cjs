@@ -13,6 +13,7 @@ function checkBundle() {
         ['Cg button', /\bCg=\w+=>\{let\{([^}]+)\}/, ['children', 'disabled', 'variant']],
         ['Og text input', /function Og\(\{([^}]+)\}\)/, ['value', 'maxLength', 'onChange', 'label']],
         ['Ud spacing', /function Ud\(\{(size):\w+\}\)\{return \w+\.createElement\("div"/, []],
+        ['vse layout button', /function vse\(\{([^}]+)\}\)/, ['isListLayout', 'onClick']],
         ['Q facet', /function Q\(\w+\)\{return\(0,\w+\.useMemo\)\(\(\)=>\w+\(\w+\)\?\w+:\w+\(\w+\)/, []],
         ['k derived facet', /function k\(\w+,\w+,\w+,\w+=\w+\)\{const \w+=\(0,\w+\.useCallback\)\([^)]*\);return\(0,\w+\.useMemo\)/, []]
     ];
@@ -44,6 +45,11 @@ function prepare() {
     }
     for (const [, key] of source.matchAll(/\blabels\.(\w+)/g)) {
         assert.ok(labels[key], 'Label not exported by loadScript: ' + key);
+    }
+    const strategyList = source.match(/\bconst strategies\s*=\s*\[([^\]]+)\]/);
+    assert.ok(strategyList, 'Missing strategies list');
+    for (const [, name] of strategyList[1].matchAll(/"(\w+)"/g)) {
+        assert.ok(labels['strategy_' + name], 'Strategy label not exported by loadScript: strategy_' + name);
     }
     const options = JSON.stringify({path: '/hbui/bedlink-test/', labels});
     fs.writeFileSync(generated('page-script'), source.replace(marker, () => options));
@@ -159,6 +165,9 @@ async function check(file) {
             await h.poll({...online, status, retryMessage:status === 'retrying' ? 'Retry' : ''});
             button({offline:'connect', connecting:'cancel_connect', retrying:'retry_now', online:'disconnect'}[status]);
         }
+        button('layout_grid').props.onClick();
+        button('layout_list').props.onClick();
+        button('layout_grid');
         button('room_details').props.onClick();
         await button('join').props.onClick();
         assert.equal(h.action?.kind, 'join');

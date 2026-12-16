@@ -113,9 +113,16 @@ void showForm(Player& player) {
         .textField(label("settings.address"), address)
         .toggle(label("settings.auto"), automatic)
         .button(label("settings.apply"), [view, address, automatic] {
-            runAction(view, [url = address.getData(), autoConnect = automatic.getData()] {
+            auto url = signaling::resolveLobbyAddress(address.getData());
+            auto autoConnect = automatic.getData();
+            std::weak_ptr<FormView> weakView = view;
+            runAction(view, [weakView, url, autoConnect, address] {
                 if (!signaling::validLobbyAddress(std::wstring(winrt::to_hstring(url)))) return label("settings.invalid");
-                return label(signaling::applyLobbySettings(url, autoConnect) ? "page.saved" : "settings.save_failed");
+                if (!signaling::applyLobbySettings(url, autoConnect)) return label("settings.save_failed");
+                ll::thread::ServerThreadExecutor::getDefault().execute([weakView, address, url] mutable {
+                    if (weakView.lock()) address.setData(url);
+                });
+                return label("page.saved");
             });
         })
         .closeButton();

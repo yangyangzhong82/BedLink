@@ -68,6 +68,23 @@ const bedlinkPage = (() => {
         return { page, button, gap, message, field, roster };
     }
     let serial = 0;
+    let savedLayout = "list";
+    try {
+        if (typeof localStorage !== "undefined" && localStorage.getItem("bedlink.roomLayout") === "grid") {
+            savedLayout = "grid";
+        }
+    } catch (_) { }
+    function gridColumns() {
+        if (typeof window === "undefined") return 3;
+        const rem = typeof getComputedStyle === "function" && typeof document !== "undefined" && document.documentElement
+            ? parseFloat(getComputedStyle(document.documentElement).fontSize) || 10
+            : 10;
+        const widthRem = window.innerWidth / rem;
+        if (widthRem >= 136) return 4;
+        if (widthRem >= 102) return 3;
+        if (widthRem >= 68) return 2;
+        return 1;
+    }
     function encodeAction(action) {
         return encodeURIComponent(JSON.stringify(action)).replace(
             /%([0-9a-f]{2})|([a-z0-9_.!~*'()-])/gi,
@@ -105,10 +122,21 @@ const bedlinkPage = (() => {
         const [strategy, setStrategy] = t.useState("auto");
         const [notice, setNotice] = t.useState("");
         const [busy, setBusy] = t.useState(false);
+        const [layout, setLayout] = t.useState(savedLayout);
+        const [columns, setColumns] = t.useState(gridColumns());
         const pending = t.useRef("");
         const mounted = t.useRef(false);
         const settingsInitialized = t.useRef(false);
         const joiningRoom = t.useRef("");
+        const listLayoutFacet = typeof Q === "function" ? Q(layout === "list") : null;
+
+        t.useEffect(() => {
+            if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+            const onResize = () => setColumns(gridColumns());
+            onResize();
+            window.addEventListener("resize", onResize);
+            return () => window.removeEventListener("resize", onResize);
+        }, []);
 
         t.useEffect(() => {
             mounted.current = true;
@@ -130,7 +158,10 @@ const bedlinkPage = (() => {
                         pending.current = "";
                         setBusy(false);
                         setNotice(next.result.message);
-                        if (next.result.saved && !settingsOnly) setSettings(false);
+                        if (next.result.saved) {
+                            setAddress(next.address);
+                            if (!settingsOnly) setSettings(false);
+                        }
                         if (next.result.message) joiningRoom.current = "";
                     }
                     // 只关闭发起本次加入的面板。重新打开大厅仍可主动离房。
@@ -210,6 +241,23 @@ const bedlinkPage = (() => {
             return button(room.state === "full" ? labels.full : labels.join, () => act("join", { room: room.roomId }),
                 busy || state.pending || !!state.room || room.state === "full", "primary");
         }
+        function toggleLayout() {
+            const next = layout === "list" ? "grid" : "list";
+            savedLayout = next;
+            try {
+                if (typeof localStorage !== "undefined") localStorage.setItem("bedlink.roomLayout", next);
+            } catch (_) { }
+            setLayout(next);
+        }
+        function layoutToggle() {
+            const isList = layout === "list";
+            if (typeof vse === "function" && listLayoutFacet) {
+                return h("div", { style: { flexShrink: 0, marginRight: "1rem" } },
+                    h(vse, { isListLayout: listLayoutFacet, onClick: toggleLayout }));
+            }
+            return h("div", { style: { width: "12rem", flexShrink: 0, marginRight: "1rem" } },
+                button(isList ? labels.layout_grid : labels.layout_list, toggleLayout, false));
+        }
         function roomRow(room) {
             const open = () => openDetails(room.roomId);
             return h("div", { key: room.roomId, onClick: open, style: { ...card, ...row, flexWrap: "wrap",
@@ -225,18 +273,46 @@ const bedlinkPage = (() => {
                 h("div", { style: actionWidth, onClick: e => e.stopPropagation() },
                     roomAction(room), gap(), button(labels.room_details, open, false)));
         }
+        function roomCard(room) {
+            const open = () => openDetails(room.roomId);
+            const width = (100 / columns) + "%";
+            return h("div", { key: room.roomId, style: { width, boxSizing: "border-box",
+                padding: "0 0.6rem 1.2rem", display: "flex", flexDirection: "column" } },
+                h("div", { onClick: open, style: { ...column, flexGrow: 1, backgroundColor: "#313233",
+                    padding: "1.2rem", borderTop: "0.4rem solid " + (room.state === "full" ? "#8c8d90" : "#6cc349") } },
+                    h("div", { style: { ...column, flexGrow: 1, marginBottom: "1rem" } },
+                        h("div", { style: heading }, room.roomName),
+                        h("div", { style: { ...row, flexWrap: "wrap", justifyContent: "space-between", marginTop: "0.6rem" } },
+                            h("div", { style: { ...wrap, marginRight: "0.8rem" } }, labels.room_host + "  " + room.hostName),
+                            h("div", { style: { flexShrink: 0 } }, labels.room_players + "  " + occupancy(room))),
+                        h("div", { style: { ...muted, marginTop: "0.5rem" } }, labels.game_version + "  " + (room.mcVersion || "—")
+                            + "   ·   " + labels.latency + "  " + latency(room)),
+                        h("div", { style: { ...muted, marginTop: "0.3rem" } }, labels.protocol + "  " + (room.protocolVersion || "—")),
+                        roster(room)),
+                    h("div", { style: { ...row, flexShrink: 0 }, onClick: e => e.stopPropagation() },
+                        h("div", { style: { ...grow, marginRight: "0.6rem" } }, roomAction(room)),
+                        h("div", { style: grow }, button(labels.room_details, open, false)))));
+        }
         function roomList() {
+            if (!rooms.length && !online) return null;
+            const header = h("div", { style: { ...row, marginBottom: "0.8rem" } },
+                layoutToggle(),
+                h("div", { style: grow }, labels.public_rooms + " (" + rooms.length + ")"));
             if (rooms.length) return h("div", null,
-                h("div", { style: { marginBottom: "0.8rem" } }, labels.public_rooms + " (" + rooms.length + ")"),
-                rooms.map(roomRow));
-            if (!online) return null;
-            return h("div", { style: { ...column, flexGrow: 1, alignItems: "center", justifyContent: "center",
-                padding: "1.6rem 0", textAlign: "center" } },
-                // 复用世界页的空列表插画。
-                typeof Pie === "string" ? h("img", { src: Pie, alt: "", style: {
-                    width: "22.4rem", height: "9.6rem", imageRendering: "pixelated", marginBottom: "1.2rem" } }) : null,
-                h("div", { style: { fontSize: "2rem" } }, labels.empty),
-                h("div", { style: { ...muted, maxWidth: "46rem", marginTop: "0.6rem" } }, labels.empty_hint));
+                header,
+                layout === "grid"
+                    ? h("div", { style: { display: "flex", flexDirection: "row", flexWrap: "wrap",
+                        marginLeft: "-0.6rem", marginRight: "-0.6rem" } }, rooms.map(roomCard))
+                    : rooms.map(roomRow));
+            return h("div", { style: { ...column, flexGrow: 1 } },
+                header,
+                h("div", { style: { ...column, flexGrow: 1, alignItems: "center", justifyContent: "center",
+                    padding: "1.6rem 0", textAlign: "center" } },
+                    // 复用世界页的空列表插画。
+                    typeof Pie === "string" ? h("img", { src: Pie, alt: "", style: {
+                        width: "22.4rem", height: "9.6rem", imageRendering: "pixelated", marginBottom: "1.2rem" } }) : null,
+                    h("div", { style: { fontSize: "2rem" } }, labels.empty),
+                    h("div", { style: { ...muted, maxWidth: "46rem", marginTop: "0.6rem" } }, labels.empty_hint)));
         }
         function diagnosticDetails() {
             const info = state.diagnostics;

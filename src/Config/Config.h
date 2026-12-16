@@ -3,17 +3,20 @@
 #include "Reflectable.h"
 #include "ll/api/io/LogLevel.h"
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bedlink {
+
+inline constexpr std::string_view kDefaultSignalingUrl = "ws://Z9C.52MC.PRO:32030/ws";
 
 struct Config {
     int              version                  = 1;
     ll::io::LogLevel logLevel                 = ll::io::LogLevel::Info;
     std::string      language                 = "zh_CN";
 
-    // 中心信令服务器 WebSocket 地址（ws:// 或 wss://），留空时不连接大厅
-    std::string      signalingUrl             = "";
+    // 中心信令服务器 WebSocket 地址（ws:// 或 wss://），留空时自动回填并使用默认地址
+    std::string      signalingUrl             = std::string(kDefaultSignalingUrl);
     // 大厅显示名，留空使用游戏内玩家名
     std::string      displayName              = "";
     // 游戏启动后自动连接已配置的中心服

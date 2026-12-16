@@ -1192,6 +1192,14 @@ std::string lobbyPageAction(std::string const& action, std::string const& argume
     return error.empty() ? std::string{} : std::string(tr(error));
 }
 
+std::string resolveLobbyAddress(std::string_view address) {
+    constexpr std::string_view whitespace = " \t\r\n";
+    auto first = address.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) return std::string(kDefaultSignalingUrl);
+    auto last = address.find_last_not_of(whitespace);
+    return std::string(address.substr(first, last - first + 1));
+}
+
 bool validLobbyAddress(std::wstring const& address) {
     if ((_wcsnicmp(address.c_str(), L"ws://", 5) && _wcsnicmp(address.c_str(), L"wss://", 6))
         || address.find_first_of(L" \t\r\n#") != std::wstring::npos)
@@ -1206,8 +1214,9 @@ bool validLobbyAddress(std::wstring const& address) {
     }
 }
 
-bool applyLobbySettings(std::string const& url, bool autoConnect, std::string const& strategy) {
+bool applyLobbySettings(std::string const& rawUrl, bool autoConnect, std::string const& strategy) {
     std::lock_guard lock(mutex);
+    auto url = resolveLobbyAddress(rawUrl);
     auto selected = strategy.empty() ? config.connectionStrategy : strategy;
     if (parseStrategy(selected) == ConnectionStrategy::Auto) selected = "auto";
     bool addressChanged = url != config.signalingUrl;
@@ -1257,6 +1266,12 @@ void enableLobby() {
         }
     );
     std::lock_guard lock(mutex);
+    auto resolved = resolveLobbyAddress(config.signalingUrl);
+    if (resolved != config.signalingUrl) {
+        if (!ConfigManager::getInstance().saveLobbySettings(resolved, config.autoConnect, config.connectionStrategy)) {
+            config.signalingUrl = resolved;
+        }
+    }
     addressConfigured = validLobbyAddress(std::wstring(winrt::to_hstring(config.signalingUrl)));
     if (config.autoConnect && addressConfigured && !lobby) {
         logger.info(tr("lobby.auto_connect", config.signalingUrl));

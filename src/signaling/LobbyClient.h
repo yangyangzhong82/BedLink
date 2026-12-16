@@ -10,6 +10,7 @@ void enableLobby();
 void disableLobby();
 void notifyGuestConnectFailed(uint64_t hostId);
 std::string_view connectLobby();
+std::string resolveLobbyAddress(std::string_view address);
 bool applyLobbySettings(std::string const& url, bool autoConnect, std::string const& strategy = {});
 bool validLobbyAddress(std::wstring const& address);
 nlohmann::json lobbyPageState();
