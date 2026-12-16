@@ -26,6 +26,8 @@ func embeddedTemplate() *turn.EmbeddedConfig {
 	return &turn.EmbeddedConfig{
 		ListenPort:              32030,
 		RelayPorts:              []uint16{32031, 32032},
+		MaxAllocations:          turn.DefaultMaxAllocations,
+		MaxSessionAllocations:   turn.DefaultMaxSessionAllocations,
 		MaxBandwidthMbps:        25,
 		MaxSessionBandwidthMbps: 5,
 	}
@@ -96,8 +98,17 @@ func completeEmbeddedConfig(path string, data []byte, cfg config) error {
 			if fields.Embedded["listenPort"] == nil {
 				c.ListenPort = defaults.ListenPort
 			}
-			if fields.Embedded["relayPorts"] == nil {
+			if !c.SinglePort && fields.Embedded["relayPorts"] == nil {
 				c.RelayPorts = defaults.RelayPorts
+			}
+		}
+		if fields.Embedded["maxAllocations"] == nil {
+			c.MaxAllocations = defaults.MaxAllocations
+		}
+		if fields.Embedded["maxSessionAllocations"] == nil {
+			c.MaxSessionAllocations = defaults.MaxSessionAllocations
+			if c.MaxAllocations > 0 {
+				c.MaxSessionAllocations = min(c.MaxSessionAllocations, c.MaxAllocations)
 			}
 		}
 		if fields.Embedded["maxBandwidthMbps"] == nil {
@@ -111,7 +122,14 @@ func completeEmbeddedConfig(path string, data []byte, cfg config) error {
 		}
 		cfg.EmbeddedTURN = &c
 	}
-	for _, key := range []string{"enabled", "publicHost", "listenPort", "relayPorts", "tcp", "maxBandwidthMbps", "maxSessionBandwidthMbps"} {
+	for _, key := range []string{
+		"enabled", "publicHost", "listenPort", "singlePort", "relayPorts", "tcp",
+		"maxAllocations", "maxSessionAllocations", "maxBandwidthMbps", "maxSessionBandwidthMbps",
+	} {
+		// nil 不会写入 JSON，不能仅因该字段缺失而反复重写配置。
+		if key == "relayPorts" && cfg.EmbeddedTURN.RelayPorts == nil {
+			continue
+		}
 		if fields.Embedded[key] == nil {
 			return replaceConfig(path, cfg)
 		}

@@ -17,20 +17,42 @@ import (
 	pion "github.com/pion/turn/v5"
 )
 
+const (
+	DefaultMaxAllocations        = 256
+	DefaultMaxSessionAllocations = 16
+)
+
 // NAT 映射必须保留 UDP 端口号。中继端口可以不连续。
 type EmbeddedConfig struct {
 	Enabled                 bool     `json:"enabled"`
 	PublicHost              string   `json:"publicHost"`
 	ListenPort              uint16   `json:"listenPort"`
-	RelayPorts              []uint16 `json:"relayPorts"`
+	SinglePort              bool     `json:"singlePort"`
+	RelayPorts              []uint16 `json:"relayPorts,omitzero"`
 	TCP                     bool     `json:"tcp"`
+	MaxAllocations          int      `json:"maxAllocations"`
+	MaxSessionAllocations   int      `json:"maxSessionAllocations"`
 	MaxBandwidthMbps        int      `json:"maxBandwidthMbps"`
 	MaxSessionBandwidthMbps int      `json:"maxSessionBandwidthMbps"`
 }
 
 func (c *EmbeddedConfig) validate() error {
-	if c.PublicHost == "" || c.ListenPort == 0 || len(c.RelayPorts) == 0 {
-		return errors.New("embeddedTurn 需要 publicHost、listenPort 和至少一个 relayPorts 端口")
+	if c.PublicHost == "" || c.ListenPort == 0 {
+		return errors.New("embeddedTurn 需要 publicHost 和 listenPort")
+	}
+	if c.SinglePort {
+		c.RelayPorts = nil
+		if c.MaxAllocations == 0 {
+			c.MaxAllocations = DefaultMaxAllocations
+		}
+		if c.MaxSessionAllocations == 0 {
+			c.MaxSessionAllocations = min(DefaultMaxSessionAllocations, c.MaxAllocations)
+		}
+		if c.MaxSessionAllocations < 1 || c.MaxSessionAllocations > c.MaxAllocations || c.MaxAllocations > virtualPortCount {
+			return fmt.Errorf("单端口分配配额须满足 1 ≤ maxSessionAllocations ≤ maxAllocations ≤ %d", virtualPortCount)
+		}
+	} else if len(c.RelayPorts) == 0 {
+		return errors.New("多端口模式需要至少一个 relayPorts 端口")
 	}
 	seen := map[uint16]bool{c.ListenPort: true}
 	for _, port := range c.RelayPorts {
@@ -115,7 +137,7 @@ func StartEmbedded(cfg EmbeddedConfig, configPath string, logger *slog.Logger) (
 		LoggerFactory: logs,
 		AuthHandler:   pion.LongTermTURNRESTAuthHandler(secret, logs.NewLogger("turn-auth")),
 		PacketConnConfigs: []pion.PacketConnConfig{{
-			PacketConn: udp, RelayAddressGenerator: pool, PermissionHandler: allowPeer,
+			PacketConn: udp, RelayAddressGenerator: pool, PermissionHandler: pool.allowPeer,
 		}},
 	}
 	base := fmt.Sprintf("turn:%s:%d?transport=", ip, cfg.ListenPort)
@@ -128,7 +150,7 @@ func StartEmbedded(cfg EmbeddedConfig, configPath string, logger *slog.Logger) (
 			return nil, Config{}, err
 		}
 		server.ListenerConfigs = []pion.ListenerConfig{{
-			Listener: tcp, RelayAddressGenerator: pool, PermissionHandler: allowPeer,
+			Listener: tcp, RelayAddressGenerator: pool, PermissionHandler: pool.allowPeer,
 		}}
 		local.URLs = append(local.URLs, base+"tcp")
 	}
@@ -141,8 +163,9 @@ func StartEmbedded(cfg EmbeddedConfig, configPath string, logger *slog.Logger) (
 		return nil, Config{}, err
 	}
 	logger.Info("embedded TURN listening", "public_ip", ip.String(), "port", cfg.ListenPort,
-		"tcp", cfg.TCP, "relay_ports", cfg.RelayPorts, "mbps", cfg.MaxBandwidthMbps, "session_mbps", cfg.MaxSessionBandwidthMbps)
-	if len(cfg.RelayPorts) < 2 {
+		"tcp", cfg.TCP, "single_port", cfg.SinglePort, "relay_ports", cfg.RelayPorts,
+		"mbps", cfg.MaxBandwidthMbps, "session_mbps", cfg.MaxSessionBandwidthMbps)
+	if !cfg.SinglePort && len(cfg.RelayPorts) < 2 {
 		logger.Warn("仅有一个 UDP 中继端口，无法同时为房主与客机分配中继")
 	}
 	return s, local, nil

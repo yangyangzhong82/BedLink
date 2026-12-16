@@ -16,11 +16,14 @@
         "enabled": false,
         "publicHost": "",
         "listenPort": 32030,
+        "singlePort": false,
         "relayPorts": [
             32031,
             32032
         ],
         "tcp": false,
+        "maxAllocations": 256,
+        "maxSessionAllocations": 16,
         "maxBandwidthMbps": 25,
         "maxSessionBandwidthMbps": 5
     }

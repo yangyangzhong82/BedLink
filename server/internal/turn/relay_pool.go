@@ -34,7 +34,10 @@ func publicIPv4(ip netip.Addr) bool {
 	return true
 }
 
-func allowPeer(_ net.Addr, peer net.IP) bool {
+func (p *relayPool) allowPeer(_ net.Addr, peer net.IP) bool {
+	if p.singlePort {
+		return allowVirtualPeer(peer)
+	}
 	ip, ok := netip.AddrFromSlice(peer)
 	return ok && publicIPv4(ip.Unmap())
 }
@@ -46,13 +49,17 @@ type sessionBudget struct {
 }
 
 type relayPool struct {
-	publicIP    net.IP
-	ports       []uint16
-	logger      *slog.Logger
-	total       *rate.Limiter
-	sessionMbps int
+	publicIP              net.IP
+	ports                 []uint16
+	singlePort            bool
+	maxAllocations        int
+	maxSessionAllocations int
+	logger                *slog.Logger
+	total                 *rate.Limiter
+	sessionMbps           int
 
 	mu          sync.Mutex
+	nextVirtual int
 	active      map[int]*relayConn
 	sessions    map[string]*sessionBudget
 	lastWarning time.Time
@@ -64,14 +71,25 @@ func bandwidth(mbps int) *rate.Limiter {
 
 func newRelayPool(ip netip.Addr, cfg EmbeddedConfig, logger *slog.Logger) *relayPool {
 	return &relayPool{
-		publicIP: ip.AsSlice(), ports: cfg.RelayPorts, logger: logger,
+		publicIP: ip.AsSlice(), ports: cfg.RelayPorts, singlePort: cfg.SinglePort, logger: logger,
+		maxAllocations: cfg.MaxAllocations, maxSessionAllocations: cfg.MaxSessionAllocations,
 		total: bandwidth(cfg.MaxBandwidthMbps), sessionMbps: cfg.MaxSessionBandwidthMbps,
 		active: make(map[int]*relayConn), sessions: make(map[string]*sessionBudget),
 	}
 }
 
-// 配置在创建池之前已校验。UDP 和 TCP 入口共享同一组 UDP 中继端口。
+// 配置在创建池之前已校验。UDP 和 TCP 入口共享同一个中继池。
 func (p *relayPool) Validate() error { return nil }
+
+var errAllocationQuota = errors.New("TURN allocation quota exceeded")
+
+func (p *relayPool) quotaExceeded(scope string, active, limit int) error {
+	if time.Since(p.lastWarning) >= 5*time.Second {
+		p.lastWarning = time.Now()
+		p.logger.Warn("TURN 中继分配已达上限", "scope", scope, "active", active, "limit", limit)
+	}
+	return errAllocationQuota
+}
 
 func (p *relayPool) AllocatePacketConn(req pion.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
 	if req.Network != "udp4" && req.Network != "udp" {
@@ -79,10 +97,47 @@ func (p *relayPool) AllocatePacketConn(req pion.AllocateListenerConfig) (net.Pac
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	budget := p.sessions[req.UserID]
+	var socket net.PacketConn
+	var addr *net.UDPAddr
+	var err error
+	capacity := len(p.ports)
+	if p.singlePort {
+		// 配额检查和登记共用池锁，在创建虚拟连接及其收包队列之前拒绝超额请求。
+		capacity = p.maxAllocations
+		if len(p.active) >= capacity {
+			return nil, nil, p.quotaExceeded("global", len(p.active), capacity)
+		}
+		if budget != nil && budget.refs >= p.maxSessionAllocations {
+			return nil, nil, p.quotaExceeded("session", budget.refs, p.maxSessionAllocations)
+		}
+		socket, addr, err = p.allocateVirtual(req.RequestedPort)
+	} else {
+		socket, addr, err = p.allocateUDP(req.RequestedPort)
+	}
+	if err != nil {
+		if time.Since(p.lastWarning) >= 5*time.Second {
+			p.lastWarning = time.Now()
+			p.logger.Warn("TURN 无可用中继端口", "active", len(p.active), "capacity", capacity, "bind_error", err)
+		}
+		return nil, nil, err
+	}
+	if budget == nil {
+		budget = &sessionBudget{limit: bandwidth(p.sessionMbps)}
+		p.sessions[req.UserID] = budget
+	}
+	budget.refs++
+	conn := &relayConn{PacketConn: socket, pool: p, port: addr.Port, user: req.UserID, budget: budget}
+	p.active[addr.Port] = conn
+	p.logger.Info("TURN relay allocated", "port", addr.Port, "active", len(p.active), "capacity", capacity)
+	return conn, addr, nil
+}
+
+func (p *relayPool) allocateUDP(requested int) (net.PacketConn, *net.UDPAddr, error) {
 	var bindErr error
 	for _, candidate := range p.ports {
 		port := int(candidate)
-		if p.active[port] != nil || (req.RequestedPort != 0 && req.RequestedPort != port) {
+		if p.active[port] != nil || (requested != 0 && requested != port) {
 			continue
 		}
 		udp, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
@@ -90,20 +145,10 @@ func (p *relayPool) AllocatePacketConn(req pion.AllocateListenerConfig) (net.Pac
 			bindErr = err
 			continue
 		}
-		budget := p.sessions[req.UserID]
-		if budget == nil {
-			budget = &sessionBudget{limit: bandwidth(p.sessionMbps)}
-			p.sessions[req.UserID] = budget
-		}
-		budget.refs++
-		conn := &relayConn{PacketConn: udp, pool: p, port: port, user: req.UserID, budget: budget}
-		p.active[port] = conn
-		p.logger.Info("TURN relay allocated", "port", port, "active", len(p.active), "capacity", len(p.ports))
-		return conn, &net.UDPAddr{IP: p.publicIP, Port: port}, nil
+		return udp, &net.UDPAddr{IP: p.publicIP, Port: port}, nil
 	}
-	if time.Since(p.lastWarning) >= 5*time.Second {
-		p.lastWarning = time.Now()
-		p.logger.Warn("TURN 无可用中继端口", "active", len(p.active), "capacity", len(p.ports), "bind_error", bindErr)
+	if bindErr != nil {
+		return nil, nil, bindErr
 	}
 	return nil, nil, errors.New("no available TURN relay port")
 }
@@ -151,7 +196,7 @@ func (c *relayConn) activePeer(port int) bool {
 // 只允许投递到池内正在使用的另一端口，不把公网地址当作任意本地服务入口。
 func (c *relayConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	peer, ok := addr.(*net.UDPAddr)
-	if !ok || !allowPeer(nil, peer.IP) {
+	if !ok || !c.pool.allowPeer(nil, peer.IP) {
 		return len(data), nil
 	}
 	if peer.IP.Equal(c.pool.publicIP) {
@@ -177,7 +222,7 @@ func (c *relayConn) ReadFrom(data []byte) (int, net.Addr, error) {
 		peer := addr.(*net.UDPAddr)
 		if peer.IP.IsLoopback() && c.activePeer(peer.Port) {
 			addr = &net.UDPAddr{IP: c.pool.publicIP, Port: peer.Port}
-		} else if !allowPeer(nil, peer.IP) {
+		} else if !c.pool.allowPeer(nil, peer.IP) {
 			continue
 		}
 		if c.consume(n) {

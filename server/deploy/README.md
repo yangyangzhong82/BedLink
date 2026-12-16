@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | TCP 32030 | 大厅连接 | `listen` |
 | UDP 32030 | TURN 入口 | `embeddedTurn.listenPort` |
-| UDP 32031、32032 | 转发游戏数据 | `embeddedTurn.relayPorts` |
+| UDP 32031、32032 | 仅默认多端口模式需要映射 | `embeddedTurn.relayPorts` |
 
 大厅支持双栈监听，内置 TURN 仅支持 IPv4。所有 TURN 端口须共用一个公网 IPv4，公网与内网端口号一一对应且相同。中继端口可以不连续。大厅已占用同号 TCP 端口时，保持 `tcp` 为 `false`。
 
@@ -31,15 +31,38 @@
 
 停止服务，打开 `bedlink-server.json`。确认 `turn.urls` 为 `[]`、`turn.staticAuthSecret` 为 `""`。按下表示例修改已有的 `embeddedTurn`，保存后重启。
 
+**NAT VPS 只有一个 UDP 映射时**，可将 `embeddedTurn` 设为以下内容。将域名和端口换成实际值。若大厅也使用 32030，只需映射 TCP 32030 和 UDP 32030。
+
+```json
+{
+    "enabled": true,
+    "publicHost": "turn.example.org",
+    "listenPort": 32030,
+    "singlePort": true,
+    "tcp": false,
+    "maxAllocations": 256,
+    "maxSessionAllocations": 16,
+    "maxBandwidthMbps": 25,
+    "maxSessionBandwidthMbps": 5
+}
+```
+
+单端口模式保留 P2P 直连。需要中继时，房主和加入者必须都能连接同一个内置 TURN 实例。两端通过入口收发数据，服务端在内存中转发。日志中的虚拟端口和 ICE 候选中的 `198.19.192.0/18` 地址无需映射。若需要单侧中继、与其他 TURN 互通，或客户端无法使用虚拟候选，请改回 `singlePort: false` 并配置和映射 `relayPorts`。
+
 | 字段 | 示例值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 开启内置中继，默认关闭 |
 | `publicHost` | `"turn.example.org"` | 换成公网 IPv4 或仅解析到一个公网 IPv4 的域名，省略协议和端口。IP 变化后需重启 |
 | `listenPort` | `32030` | TURN 入口端口 |
-| `relayPorts` | `[32031, 32032]` | 每次分配占一个 UDP 端口，房主和加入者可能各占一个。多人联机或重连时可能需要更多 |
-| `tcp` | `false` | 开启后额外监听同号 TCP 端口，仍需 UDP 中继端口 |
+| `singlePort` | `false` | 默认使用多端口模式。设为 `true` 时只需一个 UDP 入口，忽略 `relayPorts` |
+| `relayPorts` | `[32031, 32032]` | 多端口模式下每次分配占一个 UDP 端口，房主和加入者可能各占一个。单端口模式可省略 |
+| `tcp` | `false` | 开启后额外监听同号 TCP 端口，UDP 入口仍会监听 |
+| `maxAllocations` | `256` | 仅单端口模式生效。整个实例同时保留的中继分配数，跳过末段为 0 和 255 的虚拟地址后最多 16256 个 |
+| `maxSessionAllocations` | `16` | 仅单端口模式生效。每个大厅会话同时保留的中继分配数，不能超过全局上限 |
 | `maxBandwidthMbps` | `25` | 所有中继会话合计带宽上限，单位 Mbps |
 | `maxSessionBandwidthMbps` | `5` | 每个会话的带宽上限，不能超过总上限 |
+
+分配配额按活跃的 TURN 分配计数。直连协商和重连也可能临时占用名额，房主连接多名玩家时会共用房主的会话配额。达到上限后只拒绝新分配，已有分配关闭或到期后归还名额。两项配额省略或设为 `0` 时使用默认值，单会话默认值最多取全局上限。
 
 首次启用会在配置旁生成 `<配置文件名>.turn.key`。**请限制文件访问权限，勿公开或分发密钥。** 临时凭据有效期由 `turn.ttlSec` 控制，默认 600 秒。
 
@@ -51,7 +74,8 @@
 | --- | --- |
 | `embedded TURN listening` | TURN 入口已监听。若外网连不上，核对公网地址和 UDP 映射。 |
 | `TURN relay allocated` | 已分配中继端口。直连协商期间也可能出现，单凭这条日志无法判断最终路径。 |
-| `TURN 无可用中继端口` | 检查端口占用。若经常满，对应增加 UDP 映射、防火墙放行端口和 `relayPorts` 条目。 |
+| `TURN 中继分配已达上限` | `scope=global` 表示全局配额已满，`scope=session` 表示单会话配额已满。`active` 和 `limit` 分别为当前数量和上限。 |
+| `TURN 无可用中继端口` | 多端口模式下检查端口占用及映射。单端口模式下检查虚拟端口分配情况，增加 UDP 映射无效。 |
 | `TURN relay released` | 端口已释放。`bytes` 统计收发总量，`rate_drops` 大于 0 表示触发限速丢包。 |
 
 <details>
@@ -60,6 +84,10 @@
 若原配置未启用 TURN，把 `start-embedded-turn.ps1` 放在服务端程序旁，停止大厅后在该目录执行下方命令。请替换示例域名和端口，先自行配置防火墙和 NAT 映射。
 
 ```powershell
+# 单端口模式
+.\start-embedded-turn.ps1 -PublicHost turn.example.org -ListenPort 32030 -SinglePort
+
+# 或使用多端口模式
 .\start-embedded-turn.ps1 -PublicHost turn.example.org -ListenPort 32030 -RelayPorts 32031,32032
 ```
 
