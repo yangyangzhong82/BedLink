@@ -134,6 +134,60 @@ std::string frame(std::string_view type, Json payload, std::string_view request 
     return msg.dump();
 }
 
+void logIceCandidates(
+    std::string_view direction,
+    uint64_t local,
+    uint64_t peer,
+    std::string_view signal,
+    bool directOnly,
+    bool relayOnly
+) {
+    size_t host = 0, srflx = 0, relay = 0, other = 0, total = 0;
+    size_t pos = 0;
+    while ((pos = signal.find("candidate:", pos)) != std::string_view::npos) {
+        auto end = signal.find_first_of("\r\n", pos);
+        auto candidate = signal.substr(pos, end == std::string_view::npos ? signal.size() - pos : end - pos);
+        auto typePos = candidate.find(" typ ");
+        auto type = typePos == std::string_view::npos
+                        ? std::string_view{}
+                        : candidate.substr(typePos + 5, candidate.find_first_of(" \t", typePos + 5) - (typePos + 5));
+        if (type == "host") ++host;
+        else if (type == "srflx") ++srflx;
+        else if (type == "relay") ++relay;
+        else ++other;
+
+        auto action = directOnly && type == "relay" ? "filtered_directOnly"
+                    : relayOnly && type != "relay" ? "filtered_relayOnly"
+                                                    : "allowed_by_policy";
+        diag::event(
+            "ice_candidate direction={} local={} peer={} action={} candidate={}",
+            direction,
+            local,
+            peer,
+            action,
+            std::string(candidate)
+        );
+        ++total;
+        pos = end == std::string_view::npos ? signal.size() : end + 1;
+    }
+    if (total) {
+        auto end = signal.find(' ');
+        auto kind = signal.substr(0, end);
+        diag::event(
+            "ice_candidate_summary direction={} local={} peer={} signal={} total={} host={} srflx={} relay={} other={}",
+            direction,
+            local,
+            peer,
+            kind,
+            total,
+            host,
+            srflx,
+            relay,
+            other
+        );
+    }
+}
+
 std::string_view lobbyErrorKey(std::string_view code, std::string_view detail, std::string_view request, bool host) {
     if (code == "ROOM_FULL") return "lobby.room_full";
     if (code == "TURN_REQUIRED") return "lobby.turn_required";
@@ -363,7 +417,15 @@ struct Lobby {
             auto                         ws = weak.lock();
             if (!ws || (asHost && from != local) || data.empty() || data.size() > 65536) return false;
             std::string signal = data;
-            if (directOnly && !keepDirectCandidates(signal)) return true;
+            logIceCandidates("out", from, to, signal, directOnly, relayOnly);
+            bool const containsRelay = signal.find(" typ relay") != std::string::npos;
+            if (directOnly && !keepDirectCandidates(signal)) {
+                diag::event("ice_candidate_filtered direction=out local={} peer={} type=relay policy=directOnly", from, to);
+                return true;
+            }
+            if (directOnly && containsRelay) {
+                diag::event("ice_candidate_filtered direction=out local={} peer={} type=relay policy=directOnly", from, to);
+            }
             if (relayOnly && !keepRelayCandidates(signal)) return true;
             return ws->send(frame(
                 "signal.send",
@@ -377,6 +439,7 @@ struct Lobby {
             ));
         });
         diag::event("room_enter role={} local={}", asHost ? "host" : "guest", localId);
+        diag::event("ice_policy strategy={} has_turn={}", static_cast<int>(strategy), hasTurnConfig);
         logger.info(tr("lobby.room", room));
     }
 
@@ -389,7 +452,19 @@ struct Lobby {
     }
 
     void receiveSignal(uint64_t peer, std::string data, std::string const& messageId) {
-        if (strategy == ConnectionStrategy::DirectOnly && !keepDirectCandidates(data)) return;
+        logIceCandidates("in", localId, peer, data,
+                         strategy == ConnectionStrategy::DirectOnly,
+                         strategy == ConnectionStrategy::RelayOnly);
+        if (strategy == ConnectionStrategy::DirectOnly) {
+            bool const containsRelay = data.find(" typ relay") != std::string::npos;
+            if (!keepDirectCandidates(data)) {
+                diag::event("ice_candidate_filtered direction=in local={} peer={} type=relay policy=directOnly", localId, peer);
+                return;
+            }
+            if (containsRelay) {
+                diag::event("ice_candidate_filtered direction=in local={} peer={} type=relay policy=directOnly", localId, peer);
+            }
+        }
         if (strategy == ConnectionStrategy::RelayOnly && !keepRelayCandidates(data)) return;
         if (data.starts_with("CONNECTREQUEST ") || data.starts_with("CONNECTRESPONSE ")) {
             candidateWindows.erase(peer);

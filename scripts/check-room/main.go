@@ -25,15 +25,33 @@ const (
 func (m testMode) usesSession() bool { return m == activityWorld || m == inviteWorld }
 func (m testMode) entersWorld() bool { return m == joinWorld || m.usesSession() }
 
+func configuredMode(value string) (testMode, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "anonymous":
+		return anonymous, nil
+	case "login":
+		return signedHandshake, nil
+	case "join":
+		return joinWorld, nil
+	case "activity":
+		return activityWorld, nil
+	case "invite":
+		return inviteWorld, nil
+	default:
+		return anonymous, fmt.Errorf("mode 无效，支持 anonymous、login、join、activity、invite")
+	}
+}
+
 func main() {
 	url := flag.String("url", "", "大厅 WebSocket 地址，优先于 check-room.json")
-	id := flag.String("room", "", "自己的房间 ID，留空从大厅列表选择")
+	id := flag.String("room", "", "房间 ID，留空使用配置或从大厅列表选择")
 	login := flag.Bool("login", false, "通过微软登录取得联机身份，适用于错误 37")
 	join := flag.Bool("join", false, "使用微软账号发送玩家登录包，等待生成后退出。可能导致同账号掉线")
 	activity := flag.Bool("activity", false, "通过所选房主对本账号可见的 Xbox 游戏活动申请进房，无需发送邀请")
-	hostTag := flag.String("gamertag", "", "活动模式下指定房主的 Xbox 玩家代号，默认使用大厅显示名")
+	hostTagFlag := flag.String("gamertag", "", "活动模式下指定房主的 Xbox 玩家代号，默认使用大厅显示名")
 	invite := flag.Bool("invite", false, "确认所选房主的 Xbox 游戏邀请，加入会话后尝试进世界")
-	relay := flag.Bool("relay", false, "仅通过大厅配置的 TURN 中继连接")
+	relayFlag := flag.Bool("relay", false, "仅通过大厅配置的 TURN 中继连接")
+	directFlag := flag.Bool("direct", false, "强制直连诊断，双方过滤 relay 候选并记录 ICE 候选对")
 	flag.Parse()
 
 	input := bufio.NewScanner(os.Stdin)
@@ -41,24 +59,58 @@ func main() {
 	if interactive {
 		fmt.Println("BedLink 单人测房")
 	}
-	mode := anonymous
 	if (*activity && *invite) || ((*invite || *activity) && (*join || *login)) {
 		fmt.Fprintln(os.Stderr, "-activity 和 -invite 为独立模式，请勿互相组合或与 -join、-login 同时使用。")
 		os.Exit(1)
 	}
-	if *activity {
-		mode = activityWorld
-	} else if *invite {
-		mode = inviteWorld
-	} else if *join {
-		mode = joinWorld
-	} else if *login {
-		mode = signedHandshake
-	}
-	address, err := lobbyAddress(*url, interactive, input)
+	cfg, err := loadConfig(*url, interactive, input)
 	if err == nil {
-		fmt.Println("大厅地址：", address)
-		err = run(address, *id, *relay, mode, input, strings.TrimSpace(*hostTag))
+		mode, modeErr := configuredMode(cfg.Mode)
+		err = modeErr
+		if err == nil {
+			provided := make(map[string]bool)
+			flag.Visit(func(value *flag.Flag) { provided[value.Name] = true })
+			if provided["activity"] || provided["invite"] || provided["join"] || provided["login"] {
+				mode = anonymous
+				if *activity {
+					mode = activityWorld
+				} else if *invite {
+					mode = inviteWorld
+				} else if *join {
+					mode = joinWorld
+				} else if *login {
+					mode = signedHandshake
+				}
+			}
+			relay, direct, strategyErr := connectionStrategy(cfg.ConnectionStrategy)
+			err = strategyErr
+			if provided["relay"] || provided["direct"] {
+				relay, direct = *relayFlag, *directFlag
+			}
+			if err == nil && relay && direct {
+				err = errors.New("connectionStrategy 不能同时设为 directOnly 和 relayOnly")
+			}
+			if err == nil {
+				roomID := cfg.RoomID
+				if *id != "" {
+					roomID = *id
+				}
+				hostTag := cfg.HostGamertag
+				if strings.TrimSpace(*hostTagFlag) != "" {
+					hostTag = *hostTagFlag
+				}
+				modeName := [...]string{"anonymous", "login", "join", "activity", "invite"}[mode]
+				strategyName := "auto"
+				if direct {
+					strategyName = "directOnly"
+				} else if relay {
+					strategyName = "relayOnly"
+				}
+				fmt.Printf("测试设置 room=%q mode=%s connectionStrategy=%s\n", roomID, modeName, strategyName)
+				fmt.Println("大厅地址：", cfg.URL)
+				err = run(cfg.URL, roomID, relay, direct, mode, input, strings.TrimSpace(hostTag))
+			}
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[未通过]", err)
@@ -72,7 +124,7 @@ func main() {
 	}
 }
 
-func run(url, id string, relay bool, mode testMode, input *bufio.Scanner, hostTag string) error {
+func run(url, id string, relay, direct bool, mode testMode, input *bufio.Scanner, hostTag string) error {
 	rooms, err := listRooms(url)
 	if err != nil {
 		return fmt.Errorf("读取大厅房间列表失败，%w", err)
@@ -103,7 +155,7 @@ func run(url, id string, relay bool, mode testMode, input *bufio.Scanner, hostTa
 	if mode == activityWorld && hostTag != "" {
 		target.HostName = hostTag
 	}
-	if err := checkRoom(url, target, relay, mode, input); err != nil {
+	if err := checkRoom(url, target, relay, direct, mode, input); err != nil {
 		return err
 	}
 	if mode.entersWorld() {

@@ -27,7 +27,7 @@ BedLink 让 Minecraft 基岩版玩家通过同一个大厅分享本地世界，�
 | --- | --- |
 | 大厅连不上 | 按 `F8` 核对地址、端口和 `/ws`，再打开 **大厅诊断** 查看最近一次错误。 |
 | 看不到朋友的房间 | 确认双方连接的是同一个大厅，房主已发布房间并保持世界运行。 |
-| 能看到房间但进不去 | 先检查游戏版本和空位。若跨网联机经常失败，请管理员检查 [TURN 中继](server/deploy/README.md#embedded-turn)。 |
+| 能看到房间但进不去（如超时/断开码 83） | 先核对版本与空位，确认策略不是 `directOnly`，并检查防火墙与代理 TUN 网卡。详见 [直连失败排查](docs/USAGE.md#8-大厅诊断与常见问题排查) 或让管理员检查 [TURN 中继](server/deploy/README.md#embedded-turn)。 |
 | 列表延迟与实际体验不同 | 列表用双方到大厅的延迟之和估算，游戏数据可能走另一条路径。 |
 
 ### 客户端命令
@@ -52,7 +52,7 @@ BedLink 让 Minecraft 基岩版玩家通过同一个大厅分享本地世界，�
 | `displayName` | `""` | 大厅显示名（最多 256 个 UTF-8 字节），留空时自动使用游戏内玩家名 |
 | `autoConnect` | `true` | 启动游戏后是否自动连接大厅 |
 | `reconnectBaseMs` | `2000` | 断线重连基础间隔（毫秒，指数退避上限 30 秒） |
-| `connectionStrategy` | `"auto"` | 游戏内大厅设置中点击切换。支持自动 `auto`、优先直连 `preferDirect`、优先中继 `preferRelay`、仅中继诊断 `relayOnly`。下次建房或加入时生效 |
+| `connectionStrategy` | `"auto"` | 游戏内大厅设置可切换自动 `auto`、优先直连 `preferDirect`、优先中继 `preferRelay`、仅中继诊断 `relayOnly`；配置文件另支持 `directOnly`（纯直连测试，会禁用中继）。下次建房或加入时生效 |
 | `toggleHotkeyVk` | `119` | 快捷设置热键的 Windows VK 码（`119` = `F8`） |
 | `defaultMaxPlayers` | `8` | 配置保留项；实际建房人数上限读取当前本地世界的多人游戏人数设置 |
 | `defaultRegion` | `"CN"` | 建房默认区域标签 |
@@ -74,7 +74,7 @@ BedLink 让 Minecraft 基岩版玩家通过同一个大厅分享本地世界，�
 
 `:32030` 在支持双栈的系统上可同时监听 IPv4 和 IPv6。直接填写 IPv6 地址时要加方括号，如 `ws://[2001:db8::1]:32030/ws`。
 
-**可选中继**　STUN 帮助双方建立直连。遇到网络限制时，可启用 [内置 TURN 或外部 coturn](server/deploy/README.md) 转发游戏数据。新版启动时会补全旧配置缺少的 `embeddedTurn` 字段，默认关闭。启用前请先核对公网地址和 UDP 端口映射。
+**可选中继**　大厅 WebSocket 只传输少量信令，不走游戏流量；启用 [内置 TURN 或外部 coturn](server/deploy/README.md) 后，仅在 P2P 打洞失败时由 TURN 双向转发游戏数据（会消耗服务器出站带宽）。不想承担中继流量时可仅下发 STUN，由房主侧原版 Azure TURN 兜底。新版启动时会补全旧配置缺少的 `embeddedTurn` 字段，默认关闭，启用前请先核对公网地址、UDP 端口映射和带宽上限。
 
 命令行参数包括 `-config <路径>`（指定配置文件）、`-listen` 和 `-stun`（仅本次覆盖）、`-healthcheck`（检查 `/healthz` 后退出）。
 
@@ -133,6 +133,19 @@ xmake -y
 联机身份会经大厅发给房主。仅在可信大厅测试自己的房间，远程连接建议使用 `wss://`。请勿分享授权码或凭据文件。
 
 测试客机 `BedLinkCheck` 会短暂占用一个名额，结束后自动退房。大厅配置了 TURN 时，追加 `-relay` 可强制客机走中继。同机测试无法覆盖异地网络环境。
+
+**从 VPS 测试跨网 ICE**：在 Windows 仓库目录运行 `.\scripts\build-check-room-windows.ps1`，默认生成 Windows x64 程序。ARM Windows VPS 使用 `-Architecture arm64`。将 `bin/check-room-windows-amd64.exe` 上传到 VPS，在 exe 同目录创建 `check-room.json`：
+
+```json
+{
+  "url": "wss://你的大厅地址/ws",
+  "roomId": "你的房间ID",
+  "mode": "login",
+  "connectionStrategy": "directOnly"
+}
+```
+
+配置好后直接运行 `.\check-room-windows-amd64.exe`。`mode` 支持 `anonymous`、`login`、`join`、`activity`、`invite`。`connectionStrategy` 支持 `auto`、`directOnly`、`relayOnly`。用 `directOnly` 会禁用测试客机的 TURN 并双向过滤 relay 候选。成功时输出实际选中的本地和远端 ICE 候选及 `using_relay`。失败时输出双方交换的候选和建连耗时。Windows 使用 DPAPI 在当前用户下保存微软授权令牌。命令行参数仍可覆盖配置，例如添加 `-relay` 做 TURN 对照，前提是大厅给客机下发了 TURN 配置。`login` 只测试 NetherNet 数据通道和 `NetworkSettings`，不会模拟玩家登录或生成玩家。
 
 **服务端联调自检**（在仓库根目录执行）：
 

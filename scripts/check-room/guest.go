@@ -7,11 +7,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/df-mc/go-nethernet"
+	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 )
@@ -23,6 +28,7 @@ type guest struct {
 	cancel context.CancelCauseFunc
 	host   uint64
 	signed bool
+	direct bool
 	ice    nethernet.Credentials
 }
 
@@ -34,6 +40,10 @@ func (g *guest) Credentials(context.Context) (*nethernet.Credentials, error) { r
 func (g *guest) Signal(ctx context.Context, s *nethernet.Signal) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	logSignalCandidates("out", g.id, g.host, s, g.direct)
+	if g.direct && !stripRelayCandidates(s) {
+		return nil
 	}
 	return g.send("signal.send", fields{
 		"roomId": g.roomID, "from": g.id, "to": g.host, "messageId": rand.Text(), "data": s.String(),
@@ -55,6 +65,10 @@ func (g *guest) Notify(n nethernet.Notifier) func() {
 			if err := s.UnmarshalText([]byte(p.Data)); err != nil {
 				g.cancel(fmt.Errorf("房主信令解析失败，%w", err))
 				return
+			}
+			logSignalCandidates("in", g.host, g.id, &s, g.direct)
+			if g.direct && !stripRelayCandidates(&s) {
+				continue
 			}
 			if n.NotifySignal(&s) {
 				switch s.Type {
@@ -93,8 +107,30 @@ func (g *guest) heartbeat() {
 	}
 }
 
-func checkRoom(url string, r room, relay bool, mode testMode, input *bufio.Scanner) error {
+func checkRoom(url string, r room, relay, direct bool, mode testMode, input *bufio.Scanner) (result error) {
 	dialer := nethernet.Dialer{}
+	if direct {
+		cleanup, err := captureICEOutput()
+		if err != nil {
+			fmt.Printf("[ICE诊断] 无法创建日志文件，仍继续测试：%v\n", err)
+		} else {
+			defer func() {
+				if result != nil {
+					fmt.Printf("[ICE诊断] 测试结束 error=%v\n", result)
+				} else {
+					fmt.Println("[ICE诊断] 测试结束 error=<nil>")
+				}
+				cleanup()
+			}()
+			fmt.Println("[ICE诊断] Pion ICE 调试已启用，完整控制台和 ICE 日志保存到 check-room-ice.log。")
+		}
+		loggerFactory := logging.NewDefaultLoggerFactory()
+		loggerFactory.ScopeLevels["ice"] = logging.LogLevelDebug
+		dialer.API = webrtc.NewAPI(webrtc.WithSettingEngine(webrtc.SettingEngine{
+			LoggerFactory: loggerFactory,
+		}))
+		dialer.Log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
 	limit := 25 * time.Second
 	if mode.entersWorld() {
 		if r.ProtocolVersion != protocol.CurrentProtocol {
@@ -155,7 +191,7 @@ func checkRoom(url string, r room, relay bool, mode testMode, input *bufio.Scann
 	defer stop()
 	ctx, cancel := context.WithCancelCause(timeout)
 	defer cancel(nil)
-	g := &guest{lobby: c, ctx: ctx, cancel: cancel, host: grant.HostNetherNetID, signed: mode != anonymous}
+	g := &guest{lobby: c, ctx: ctx, cancel: cancel, host: grant.HostNetherNetID, signed: mode != anonymous, direct: direct}
 	// 活动必须核对大厅刚返回的房主 ID。等待 Xbox 时也要维持大厅连接。
 	c.ws.SetReadDeadline(time.Time{})
 	go g.heartbeat()
@@ -185,14 +221,21 @@ func checkRoom(url string, r room, relay bool, mode testMode, input *bufio.Scann
 	}
 	hasTURN := false
 	for _, server := range grant.ICEServers {
-		g.ice.ICEServers = append(g.ice.ICEServers, nethernet.ICEServer{
-			URLs: server.URLs, Username: server.Username, Password: server.Credential,
-		})
+		var urls []string
 		for _, u := range server.URLs {
 			scheme, _, _ := strings.Cut(u, ":")
 			if scheme == "turn" || scheme == "turns" {
 				hasTURN = true
+				if direct {
+					continue
+				}
 			}
+			urls = append(urls, u)
+		}
+		if len(urls) != 0 {
+			g.ice.ICEServers = append(g.ice.ICEServers, nethernet.ICEServer{
+				URLs: urls, Username: server.Username, Password: server.Credential,
+			})
 		}
 	}
 	if relay {
@@ -202,20 +245,140 @@ func checkRoom(url string, r room, relay bool, mode testMode, input *bufio.Scann
 		dialer.ICEGatherPolicy = webrtc.ICETransportPolicyRelay
 		fmt.Println("本次客机只使用 TURN 中继。")
 	}
+	if direct {
+		fmt.Println("本次客机强制直连，已从 ICE 配置移除 TURN，并在双向信令中丢弃 relay 候选。")
+	}
 	address := strconv.FormatUint(g.host, 10)
 	if mode.entersWorld() {
 		return simulateJoin(ctx, user, g, dialer, address, nonce)
 	}
+	started := time.Now()
 	conn, err := dialer.DialContext(ctx, address, g)
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
 			err = cause
 		}
-		return fmt.Errorf("NetherNet 建连失败，%w", err)
+		return fmt.Errorf("NetherNet 建连失败，耗时 %s，%w", time.Since(started).Round(time.Millisecond), err)
 	}
 	defer conn.Close()
-	fmt.Println("[4/4] 数据通道已建立，正在等待游戏返回网络设置")
+	logSelectedCandidatePair(conn)
+	fmt.Printf("[4/4] ICE 数据通道已建立，耗时 %s，单程估算延迟 %s\n",
+		time.Since(started).Round(time.Millisecond), conn.Latency().Round(time.Millisecond))
 	return requestSettings(ctx, conn, r.ProtocolVersion)
+}
+
+func captureICEOutput() (func(), error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(filepath.Dir(executable), "check-room-ice.log")
+	file, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	originalStdout, originalStderr := os.Stdout, os.Stderr
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	os.Stdout, os.Stderr = writer, writer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.MultiWriter(originalStdout, file), reader)
+		close(done)
+	}()
+	return func() {
+		os.Stdout, os.Stderr = originalStdout, originalStderr
+		_ = writer.Close()
+		<-done
+		_ = reader.Close()
+		_ = file.Close()
+	}, nil
+}
+
+func candidateDescription(candidate interface {
+	String() string
+}) string {
+	if candidate == nil {
+		return "none"
+	}
+	return candidate.String()
+}
+
+func logSelectedCandidatePair(conn *nethernet.Conn) {
+	local, _ := conn.LocalAddr().(*nethernet.Addr)
+	remote, _ := conn.RemoteAddr().(*nethernet.Addr)
+	if local == nil || remote == nil || local.SelectedCandidate == nil || remote.SelectedCandidate == nil {
+		fmt.Println("[ICE路径] 数据通道已建立，但 Pion 未返回完整的选中候选对。")
+		return
+	}
+	usingRelay := local.SelectedCandidate.Typ == webrtc.ICECandidateTypeRelay || remote.SelectedCandidate.Typ == webrtc.ICECandidateTypeRelay
+	fmt.Printf("[ICE路径] using_relay=%t local={%s} remote={%s}\n",
+		usingRelay, candidateDescription(local.SelectedCandidate), candidateDescription(remote.SelectedCandidate))
+}
+
+func logSignalCandidates(direction string, local, peer uint64, signal *nethernet.Signal, direct bool) {
+	var host, srflx, relay, other int
+	for _, line := range strings.Split(signal.Data, "\n") {
+		line = strings.TrimSpace(line)
+		pos := strings.Index(line, "candidate:")
+		if pos < 0 {
+			continue
+		}
+		candidate := strings.TrimSpace(line[pos:])
+		typ := candidateType(candidate)
+		switch typ {
+		case "host":
+			host++
+		case "srflx":
+			srflx++
+		case "relay":
+			relay++
+		default:
+			other++
+		}
+		action := "allowed"
+		if direct && typ == "relay" {
+			action = "filtered_direct"
+		}
+		fmt.Printf("[ICE候选] direction=%s local=%d peer=%d signal=%s connection=%d action=%s %s\n",
+			direction, local, peer, signal.Type, signal.ConnectionID, action, candidate)
+	}
+	if host+srflx+relay+other != 0 {
+		fmt.Printf("[ICE候选汇总] direction=%s local=%d peer=%d signal=%s connection=%d host=%d srflx=%d relay=%d other=%d\n",
+			direction, local, peer, signal.Type, signal.ConnectionID, host, srflx, relay, other)
+	}
+}
+
+func candidateType(candidate string) string {
+	fields := strings.Fields(candidate)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "typ" {
+			return fields[i+1]
+		}
+	}
+	return "unknown"
+}
+
+func stripRelayCandidates(signal *nethernet.Signal) bool {
+	if signal.Type == nethernet.SignalTypeCandidate {
+		return candidateType(signal.Data) != "relay"
+	}
+	if signal.Type != nethernet.SignalTypeOffer && signal.Type != nethernet.SignalTypeAnswer {
+		return true
+	}
+	lines := strings.SplitAfter(signal.Data, "\n")
+	var filtered strings.Builder
+	for _, line := range lines {
+		if strings.Contains(line, "candidate:") && candidateType(line) == "relay" {
+			continue
+		}
+		filtered.WriteString(line)
+	}
+	signal.Data = filtered.String()
+	return true
 }
 
 func requestSettings(ctx context.Context, conn *nethernet.Conn, protocol int) error {

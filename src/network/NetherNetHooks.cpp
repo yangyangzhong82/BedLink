@@ -10,7 +10,9 @@
 
 #include "mc/deps/core/threading/IAsyncResult.h"
 #include "mc/deps/identity/edu_common/MessToken.h"
+#include "mc/deps/nether_net/NetworkSession.h"
 #include "mc/deps/nether_net/SimpleNetworkInterfaceImpl.h"
+#include "mc/external/webrtc/PeerConnectionInterface.h"
 #include "mc/network/ClientNetherNetConnector.h"
 #include "mc/network/ConnectionDefinition.h"
 #include "mc/network/GameConnectionInfo.h"
@@ -19,6 +21,7 @@
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/network/NetworkSystem.h"
+#include "mc/network/NetworkPeer.h"
 #include "mc/server/AllowList.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
@@ -397,11 +400,45 @@ LL_TYPE_INSTANCE_HOOK(
         bool joining = host && SignalingRouter::getInstance().isJoiningHost(*host);
         diag::event("connection_closed local_host={} world={} remote={} joining={} reason={}",
                     localHost, getHostingSession(localHost), host.value_or(0), joining, static_cast<int>(reason));
+        if (auto* peer = this->getPeerForUser(id)) {
+            auto status = peer->getNetworkStatus();
+            diag::event(
+                "connection_peer_status remote={} ice_state={} using_relay={} ping_ms={} sent_bytes={} received_bytes={} packet_loss={}",
+                host.value_or(0),
+                status.mICEState,
+                status.mUsingRelays,
+                status.mCurrentPing.get().count(),
+                status.mTotalBytesSent,
+                status.mTotalBytesReceived,
+                status.mAveragePacketLoss
+            );
+        } else {
+            diag::event("connection_peer_status remote={} unavailable=true", host.value_or(0));
+        }
         if (joining) {
             logger.warn(tr("network.guest_closed", *host, static_cast<int>(reason)));
         }
     }
     origin(id, reason, message, body, skipMessage, summary);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    IceConnectionStateHook,
+    ll::memory::HookPriority::Normal,
+    NetherNet::NetworkSession,
+    &NetherNet::NetworkSession::onIceConnectionChange,
+    void,
+    webrtc::PeerConnectionInterface::IceConnectionState newState
+) {
+    if (diag::guestAttempt.load() || gHostingId.load()) {
+        diag::event(
+            "ice_connection_state session={} state={} value={}",
+            static_cast<void*>(this),
+            magic_enum::enum_name(newState),
+            static_cast<int>(newState)
+        );
+    }
+    origin(newState);
 }
 
 // 分别观察会话建立、Login 分派和断开请求；这些事件都不代表另一端已确认。
@@ -593,7 +630,8 @@ using NetherNetHookRegistrar = diag::ObservedRegistrar<
     BEDLINK_OBSERVE(CreateTransportHook), BEDLINK_OBSERVE(SetSignalingInterfaceHook),
     BEDLINK_OBSERVE(SetRelayConfigHook), BEDLINK_OBSERVE(ServerHostHook), BEDLINK_OBSERVE(ServerDisconnectHook),
     BEDLINK_OBSERVE(GuestConnectHook), BEDLINK_OBSERVE(GuestResponseHook), BEDLINK_OBSERVE(GuestOpenHook),
-    BEDLINK_OBSERVE(GuestConnectionClosedHook), BEDLINK_OBSERVE(HostWorldTickHook), BEDLINK_OBSERVE(HostAnnouncementHook),
+    BEDLINK_OBSERVE(GuestConnectionClosedHook), BEDLINK_OBSERVE(IceConnectionStateHook),
+    BEDLINK_OBSERVE(HostWorldTickHook), BEDLINK_OBSERVE(HostAnnouncementHook),
     BEDLINK_OBSERVE(HostOpenHook), BEDLINK_OBSERVE(HostLoginReceivedHook),
     BEDLINK_OBSERVE(HostDisconnectRequestedHook), BEDLINK_OBSERVE(HostLoginHook),
     BEDLINK_OBSERVE(HostAsyncJoinHook), BEDLINK_OBSERVE(HostAsyncAuthorizedHook),
