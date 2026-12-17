@@ -2,19 +2,19 @@
   "format_version": 3,
   "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
   "tooth": "github.com/yangyangzhong82/BedLink",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "info": {
     "name": "BedLink",
     "description": "Multiplayer lobby for Minecraft Bedrock: publish and join worlds over NetherNet without Xbox friends or port forwarding.",
     "tags": ["platform:levilamina", "type:mod", "client"],
-    "avatar_url": ""
+    "avatar_url": "https://raw.githubusercontent.com/yangyangzhong82/BedLink/main/icon.png"
   },
   "variants": [
     {
-      "label": "",
+      "label": "client",
       "platform": "win-x64",
       "dependencies": {
-        "github.com/LiteLDev/LeviLamina#client": "26.60.*"
+        "github.com/LiteLDev/LeviLamina#client": ">=26.60.14 <26.61.0"
       },
       "assets": [
         {

@@ -297,4 +297,4 @@ go run ./cmd/bedlink-server -config bedlink-server.json
 - **TURN 中继（可选，解决严格 NAT 无法 P2P 的问题）**：
   - **Windows / NAT VPS 内置 TURN**：无需安装 `coturn`，直接在配置中添加 `embeddedTurn` 字段或使用 `server/deploy/start-embedded-turn.ps1` 启动，支持指定不连续的 UDP 映射端口。
   - **Linux / 外部 `coturn`**：填写 `turn.urls`（`turn:` / `turns:` 地址）和与 `coturn` 一致的 `turn.staticAuthSecret`，`ttlSec` 默认 `600` 秒（支持 `1`–`86400`）。注意内置 TURN 与外部 `turn` 配置不能同时启用。
-  - 详细 TURN 端口放行、Nginx 反代模板及 Docker Compose 部署步骤请参阅 [server/deploy/README.md](../server/deploy/README.md)。
+  - 详细 TURN 端口放行、Nginx 反代模板及 Docker Compose 部署步骤请参阅 [server/deploy/README.md](../server/deploy/README.md)，Linux 服务器从零安装与 systemd 托管请直接参阅 [Linux 服务端部署指南](SERVER_LINUX.md)。

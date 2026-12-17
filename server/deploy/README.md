@@ -97,7 +97,7 @@
 
 ## Linux / 外部 coturn
 
-本目录提供面向 Linux 服务器的 Docker Compose 模板（使用 `host` 网络模式）。
+本目录提供面向 Linux 服务器的 Docker Compose 模板（使用 `host` 网络模式）。如需包含环境准备、防火墙放行、原生二进制 + `systemd`、Nginx 证书配置与升级排查的完整步骤，请参阅 [Linux 服务端部署指南](../../docs/SERVER_LINUX.md)。
 
 ### 快速部署
 

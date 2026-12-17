@@ -34,7 +34,7 @@ function prepare() {
     assert.equal(source.split(marker).length, 2, 'Expected one options marker');
     const loader = read('src/ui/LobbyPage.cpp');
     const labels = {};
-    const languages = ['zh_CN', 'en_US'].map(locale => JSON.parse(read('lang/' + locale + '.json')));
+    const languages = ['zh_CN', 'en_US', 'zh_TW'].map(locale => JSON.parse(read('lang/' + locale + '.json')));
     // Mirror the two label lists in loadScript, not all available translation keys.
     for (const [, keys, prefix] of loader.matchAll(/for\s*\(auto key\s*:\s*\{([^}]+)\}\)\s*\{?\s*labels\[key\]\s*=\s*tr\(std::string\("(\w+)\."\)/g)) {
         for (const [, key] of keys.matchAll(/"(\w+)"/g)) {
