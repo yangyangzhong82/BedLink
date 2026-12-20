@@ -43,7 +43,7 @@ bool Entry::load() {
         getSelf().getLogger().error(tr("config.load_error"));
         return false;
     }
-    I18n::getInstance().setLanguage(config.language);
+    I18n::getInstance().setFallbackLanguage(config.language);
 
     logger.info(tr("mod.loaded"));
     return true;
@@ -51,6 +51,7 @@ bool Entry::load() {
 
 bool Entry::enable() {
     getSelf().getLogger().debug("Enabling...");
+    enableGameLanguage();
     diag::start();
     network::enableNetherNetHooks();
     signaling::enableLobby();
@@ -66,6 +67,7 @@ bool Entry::disable() {
     ui::disableLobbySettings();
     ui::disableLobbyPage();
     signaling::disableLobby();
+    disableGameLanguage();
     network::disableNetherNetHooks();
     diag::stop();
     logger.info(tr("mod.disabled"));

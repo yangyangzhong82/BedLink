@@ -92,15 +92,24 @@ bool insertLobbyPage(std::string& js, std::string const& pageScript) {
     auto        returnSize = std::string("return ").size() + rows.size();
     js.insert(body->pos,
         "if(bedlinkOpen)return " + react
-            + ".createElement(bedlinkPage.Panel,{close:()=>bedlinkShow(false),react:" + react + "});");
+            + ".createElement(bedlinkPage.Panel,{close:()=>bedlinkShow(false),labels:bedlinkLabels,react:" + react
+            + "});");
+    // 原版缓存按钮列表的生成回调，标题变化时也要刷新按钮文字和朗读提示。
+    auto const rowEnd = row->pos + row->length;
+    constexpr std::string_view deps = "},[";
+    if (js.compare(rowEnd, deps.size(), deps) == 0) {
+        js.insert(rowEnd + deps.size(), "bedlinkLabels.title,");
+    }
     js.insert(
-        row->pos + row->length - returnSize,
-        rows + ".unshift({variant:'secondary',text:bedlinkPage.title,narrationSuffix:bedlinkPage.title,"
+        rowEnd - returnSize,
+        rows + ".unshift({variant:'secondary',text:bedlinkLabels.title,narrationSuffix:bedlinkLabels.title,"
                 "onClick:()=>bedlinkShow(true)});");
-    js.insert(start->pos + start->length, "const [bedlinkOpen,bedlinkShow]=" + react + ".useState(false);");
+    js.insert(start->pos + start->length,
+        "const [bedlinkOpen,bedlinkShow]=" + react + ".useState(false);"
+        "const bedlinkLabels=bedlinkPage.useLabels(" + react + ");");
     js.insert(start->pos, pageScript + "\n");
     return js.find("bedlinkPage.Panel") != std::string::npos
-        && js.find("bedlinkPage.title,narrationSuffix:bedlinkPage.title") != std::string::npos;
+        && js.find("bedlinkLabels.title,narrationSuffix:bedlinkLabels.title") != std::string::npos;
 }
 
 std::string settingsRowState(std::string const& react, std::string const& item, std::string const& selectedTab) {
@@ -141,15 +150,16 @@ bool insertLegacySettingsPage(std::string& js, std::string const& pageScript, bo
     js.replace(*body, settingsContent.size(),
         "t.createElement(AR.Column,{wideSize:8,narrowSize:5,innerRef:r},"
         "t.createElement(Bge,{contentContainerRef:r},bedlinkOpen?"
-        "t.createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),react:t}):"
+        "t.createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),labels:bedlinkLabels,react:t}):"
         "t.createElement(Sge,{selectedTab:n,tabs:a})))");
     js.replace(*nav, settingsNav.size(),
         "t.createElement(AR.Column,{wideSize:4,narrowSize:3},t.createElement(bedlinkSettingsContext.Provider,"
-        "{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
+        "{value:{show:bedlinkShow,label:bedlinkLabels.create_room}},"
         "t.createElement(mpe,{selectedTab:bedlinkNavTab,tabs:a})))");
     js.insert(*render,
         "const bedlinkNavTab=k((tab,open)=>open?'bedlink-create-room':tab,[],[n,Q(bedlinkOpen)]);");
-    js.insert(*start + settingsComponent.size(), "const [bedlinkOpen,bedlinkShow]=t.useState(false);");
+    js.insert(*start + settingsComponent.size(),
+        "const [bedlinkOpen,bedlinkShow]=t.useState(false);const bedlinkLabels=bedlinkPage.useLabels(t);");
     js.insert(*loading,
         "bedlink&&t.createElement(re,{when:bedlinkMultiplayer},t.createElement(XJ.ListItem,"
         "{value:bedlinkValue,selected:bedlinkActive,onSelect:()=>bedlink.show(true),"
@@ -209,11 +219,12 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
     auto context = itemReact + ".createContext(null)";
     auto bodyReplacement = react + ".createElement(" + layout + ".Column,{wideSize:8,narrowSize:5,innerRef:" + innerRef
         + "}," + react + ".createElement(" + bodyContainer + ",{contentContainerRef:" + contentContainer
-        + "},bedlinkOpen?" + react + ".createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),react:"
+        + "},bedlinkOpen?" + react
+        + ".createElement(bedlinkPage.SettingsCreatePanel,{close:()=>bedlinkShow(false),labels:bedlinkLabels,react:"
         + react + "}):" + react + ".createElement(" + contentTabs + ",{selectedTab:" + contentSelected + ",tabs:"
         + contentTabList + "})))";
     auto navReplacement = react + ".createElement(" + layout + ".Column,{wideSize:4,narrowSize:3}," + react
-        + ".createElement(bedlinkSettingsContext.Provider,{value:{show:bedlinkShow,label:bedlinkPage.labels.create_room}},"
+        + ".createElement(bedlinkSettingsContext.Provider,{value:{show:bedlinkShow,label:bedlinkLabels.create_room}},"
         + react + ".createElement(" + tabComponent + ",{selectedTab:bedlinkNavTab,tabs:" + tabs + "})))";
     auto const& list = listItem->groups[1];
     auto const& text = itemMain->groups[3];
@@ -229,7 +240,9 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
     js.replace(nav->pos, nav->length, navReplacement);
     js.insert(render->pos,
         "const bedlinkNavTab=k((tab,open)=>open?'bedlink-create-room':tab,[],[" + selectedTab + ",Q(bedlinkOpen)]);");
-    js.insert(start->pos + start->length, "const [bedlinkOpen,bedlinkShow]=" + react + ".useState(false);");
+    js.insert(start->pos + start->length,
+        "const [bedlinkOpen,bedlinkShow]=" + react + ".useState(false);"
+        "const bedlinkLabels=bedlinkPage.useLabels(" + react + ");");
     js.insert(loading->pos, loadingCode);
     js.replace(select->pos, select->length,
         "onSelect:value=>{if(bedlink)bedlink.show(false);" + selectHandler + "(value)},narrationText:" + selectNarration);
@@ -241,7 +254,7 @@ bool insertSettingsPage(std::string& js, std::string const& pageScript, bool inj
         js.insert(*currentStart, pageScript + "\n");
     }
     return js.find("bedlinkPage.SettingsCreatePanel") != std::string::npos
-        && js.find("bedlinkPage.labels.create_room") != std::string::npos;
+        && js.find("bedlinkLabels.create_room") != std::string::npos;
 }
 } // namespace
 

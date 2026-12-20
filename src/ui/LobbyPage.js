@@ -1,11 +1,11 @@
 // 此组件嵌入当前客户端的设置页模块，共用原生按钮、输入框和焦点系统。
 const bedlinkPage = (() => {
-    const { path, labels } = __BEDLINK_OPTIONS__;
+    const { path, language, labels: initialLabels } = __BEDLINK_OPTIONS__;
     const connectionActions = {
-        offline: [labels.connect, "connect"],
-        connecting: [labels.cancel_connect, "disconnect"],
-        retrying: [labels.retry_now, "connect"],
-        online: [labels.disconnect, "disconnect"]
+        offline: ["connect", "connect"],
+        connecting: ["cancel_connect", "disconnect"],
+        retrying: ["retry_now", "connect"],
+        online: ["disconnect", "disconnect"]
     };
     const originalConsoleError = console.error;
     console.error = (...args) => {
@@ -91,10 +91,9 @@ const bedlinkPage = (() => {
             (_, byte, character) => byte || character.charCodeAt(0).toString(16)
         );
     }
-    function request(action, ticket = "") {
+    function requestFile(file, unavailable) {
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
-            const file = action ? "act-" + encodeAction(action) : "state-" + ticket;
             xhr.open("GET", path + file + "." + Date.now() + "-" + (++serial) + ".json", true);
             xhr.timeout = 5000;
             xhr.onload = () => {
@@ -102,15 +101,42 @@ const bedlinkPage = (() => {
                     const value = JSON.parse(xhr.responseText);
                     if (value.failure) reject(value.failure);
                     else resolve(value);
-                } catch (_) { reject(labels.unavailable); }
+                } catch (_) { reject(unavailable); }
             };
-            xhr.onerror = xhr.ontimeout = () => reject(labels.unavailable);
+            xhr.onerror = xhr.ontimeout = () => reject(unavailable);
             xhr.send();
         });
     }
 
+    function useLabels(react) {
+        const [labels, setLabels] = react.useState(initialLabels);
+        react.useEffect(() => {
+            let active = true;
+            let current = language;
+            let timer;
+            async function update() {
+                try {
+                    const next = await requestFile("labels-" + encodeURIComponent(current), initialLabels.unavailable);
+                    if (active && next.labels) {
+                        current = next.language;
+                        setLabels(next.labels);
+                    }
+                } catch (_) { }
+                if (active) timer = setTimeout(update, 1500);
+            }
+            update();
+            return () => { active = false; clearTimeout(timer); };
+        }, []);
+        return labels;
+    }
+
+    function request(action, ticket = "") {
+        const file = action ? "act-" + encodeAction(action) : "state-" + ticket;
+        return requestFile(file, initialLabels.unavailable);
+    }
+
     const strategies = ["auto", "preferDirect", "directOnly", "preferRelay", "relayOnly"];
-    function Panel({ close, react, settingsOnly = false }) {
+    function Panel({ close, react, labels = initialLabels, settingsOnly = false }) {
         const t = react;
         const h = t.createElement;
         const [state, setState] = t.useState(null);
@@ -352,7 +378,7 @@ const bedlinkPage = (() => {
                 joining ? h("div", { style: { ...actionWidth, marginRight: "0.8rem" } },
                     button(labels.cancel_join, () => act("cancel_join", { room: joining }), busy && !joiningRoom.current)) : null,
                 action ? h("div", { style: { ...actionWidth, marginRight: "0.8rem" } },
-                    button(action[0], () => act(action[1]), busy, online ? "secondary" : "primary")) : null,
+                    button(labels[action[0]], () => act(action[1]), busy, online ? "secondary" : "primary")) : null,
                 !selectedId ? h("div", { style: actionWidth }, button(labels.diagnostics, () => {
                     setNotice(""); setDiagnostics(true);
                 }, !state || busy)) : null);
@@ -381,7 +407,7 @@ const bedlinkPage = (() => {
             diagnostics ? diagnosticDetails() : showSettings ? settingsForm() : selectedId ? roomDetails(selected) : roomList());
     }
 
-    function SettingsCreatePanel({ close, react }) {
+    function SettingsCreatePanel({ close, react, labels = initialLabels }) {
         const t = react;
         const h = t.createElement;
         const [state, setState] = t.useState(null);
@@ -458,8 +484,7 @@ const bedlinkPage = (() => {
     }
 
     return {
-        title: labels.title,
-        labels,
+        useLabels,
         Panel,
         SettingsCreatePanel
     };

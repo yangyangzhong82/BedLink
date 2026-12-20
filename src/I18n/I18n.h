@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <fmt/format.h>
 #include <functional>
@@ -17,11 +18,13 @@ public:
 
     bool load(const std::filesystem::path& langDir, const std::string& defaultLang = "zh_CN");
 
-    void setLanguage(const std::string& lang);
+    void setFallbackLanguage(const std::string& lang);
+    void useGameLanguage(const std::string& lang);
 
     const std::string& getLanguage() const;
 
     std::string_view get(std::string_view key) const;
+    std::string_view getForLanguage(std::string_view key, const std::string& lang) const;
 
     template <typename... Args>
     std::string get(std::string_view key, Args&&... args) const {
@@ -49,10 +52,15 @@ private:
 
     using TranslationMap = std::unordered_map<std::string, std::string, StringHash, std::equal_to<>>;
 
-    std::string                                     mCurrentLang;
     std::string                                     mDefaultLang;
+    std::string const*                              mFallbackLang = &mDefaultLang;
+    std::atomic<std::string const*>                 mCurrentLang{&mDefaultLang};
     std::unordered_map<std::string, TranslationMap> mTranslations;
 };
+
+void enableGameLanguage();
+void initializeGameLanguage();
+void disableGameLanguage();
 
 // 便捷函数
 inline std::string_view tr(std::string_view key) { return I18n::getInstance().get(key); }

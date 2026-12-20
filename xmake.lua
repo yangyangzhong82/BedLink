@@ -78,6 +78,15 @@ target("BedLink")
     add_headerfiles("src/**.h")
     add_files("src/**.cpp")
     add_files("src/ui/LobbySettings.rc")
+    before_build(function (target)
+        os.execv("node", {"scripts/oreui-runtime-check.cjs", "page"})
+        -- xmake 不跟踪 RCDATA 引用的脚本，脚本更新时让对应的资源编译缓存失效。
+        local page = io.readfile("src/ui/LobbyPage.js", {encoding = "binary"})
+        local resource = target:objectfile("src/ui/LobbySettings.rc")
+        if os.isfile(resource) and not io.readfile(resource, {encoding = "binary"}):find(page, 1, true) then
+            os.tryrm(target:dependfile(resource))
+        end
+    end)
     add_includedirs("src")
     if is_config("target_type", "server") then
         add_defines("LL_PLAT_S")
@@ -89,6 +98,10 @@ target("BedLink")
     --  add_files("src-client/**.cpp")
     end
     after_build(function (target)
+        local page = io.readfile("src/ui/LobbyPage.js", {encoding = "binary"})
+        assert(io.readfile(target:targetfile(), {encoding = "binary"}):find(page, 1, true),
+               "BedLink.dll does not contain the current LobbyPage.js")
+        print("OreUI LobbyPage.js embedded in BedLink.dll matches source")
         local output_dir = path.join(os.projectdir(), "bin", target:name())
         os.mkdir(output_dir)
         os.cp(path.join(os.projectdir(), "config.jsonc"), path.join(output_dir, "config.jsonc"))

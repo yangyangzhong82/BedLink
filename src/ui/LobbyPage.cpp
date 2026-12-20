@@ -42,14 +42,9 @@ struct Page {
 
 std::atomic<std::shared_ptr<Page>> page;
 
-std::string loadScript(std::string const& path) {
-    auto module   = reinterpret_cast<HMODULE>(&__ImageBase);
-    auto resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_LOBBY_PAGE), RT_RCDATA);
-    if (!resource) return {};
-    auto* data = static_cast<char const*>(LockResource(LoadResource(module, resource)));
-    if (!data) return {};
-    std::string script(data, SizeofResource(module, resource));
-    Json        labels;
+Json pageLabels(std::string const& language) {
+    auto tr = [&language](std::string_view key) { return I18n::getInstance().getForLanguage(key, language); };
+    Json labels;
     for (auto key :
          {"title",
           "settings",
@@ -120,15 +115,29 @@ std::string loadScript(std::string const& path) {
         labels[key] = tr(std::string("page.") + key);
     }
     for (auto key : {"address", "auto", "apply"}) labels[key] = tr(std::string("settings.") + key);
+    return labels;
+}
+
+std::string loadScript(std::string const& path) {
+    // 模组启用时客户端语言系统可能尚未完成初始化，脚本加载时再读取一次当前语言。
+    initializeGameLanguage();
+    auto module   = reinterpret_cast<HMODULE>(&__ImageBase);
+    auto resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_LOBBY_PAGE), RT_RCDATA);
+    if (!resource) return {};
+    auto* data = static_cast<char const*>(LockResource(LoadResource(module, resource)));
+    if (!data) return {};
+    std::string script(data, SizeofResource(module, resource));
     constexpr std::string_view marker = "__BEDLINK_OPTIONS__";
     auto                       pos    = script.find(marker);
     if (pos == std::string::npos) return {};
+    auto const& language = I18n::getInstance().getLanguage();
     script.replace(
         pos,
         marker.size(),
         Json{
-            {"path",   "/hbui/" + path},
-            {"labels", labels         }
+            {"path",     "/hbui/" + path     },
+            {"language", language            },
+            {"labels",   pageLabels(language)}
     }.dump(-1, ' ', true)
     );
     return script;
@@ -214,6 +223,11 @@ Json pageRequest(std::shared_ptr<Page> const& p, std::string_view filename) {
     if (route.starts_with("diag-")) {
         logger.error("OreUI settings console error: {}", route.substr(5));
         return {{"ok", true}};
+    }
+    if (route.starts_with("labels-")) {
+        auto const& language = I18n::getInstance().getLanguage();
+        if (route.substr(7) == language) return Json::object();
+        return {{"language", language}, {"labels", pageLabels(language)}};
     }
     if (route.starts_with("state-")) {
         std::lock_guard lock(p->mutex);

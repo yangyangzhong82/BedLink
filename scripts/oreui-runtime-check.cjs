@@ -28,10 +28,22 @@ function checkBundle() {
     console.log('Client component signatures passed: Cg, Og, Ud, Q, k');
 }
 
-function prepare() {
+const marker = '__BEDLINK_OPTIONS__';
+function checkPage() {
     const source = read('src/ui/LobbyPage.js');
-    const marker = '__BEDLINK_OPTIONS__';
     assert.equal(source.split(marker).length, 2, 'Expected one options marker');
+    const page = vm.runInNewContext(source + '\n;bedlinkPage', {
+        __BEDLINK_OPTIONS__: {path: '', language: 'zh_CN', labels: {}}
+    }, {filename: 'src/ui/LobbyPage.js', timeout: 2000});
+    for (const name of ['useLabels', 'Panel', 'SettingsCreatePanel']) {
+        assert.equal(typeof page[name], 'function', 'Expected bedlinkPage.' + name + ' to be a function');
+    }
+    console.log('OreUI LobbyPage.js syntax and exports passed');
+    return source;
+}
+
+function prepare() {
+    const source = checkPage();
     const loader = read('src/ui/LobbyPage.cpp');
     const labels = {};
     const languages = ['zh_CN', 'en_US', 'zh_TW'].map(locale => JSON.parse(read('lang/' + locale + '.json')));
@@ -210,6 +222,7 @@ async function check(file) {
     console.log(file + ': runtime passed');
 }
 async function main() {
+    if (mode === 'page') return checkPage();
     if (mode === 'bundle') return checkBundle();
     if (mode === 'prepare') return prepare();
     for (const file of ['both-pages','world-page','settings-page','renamed-pages']) await check(file);

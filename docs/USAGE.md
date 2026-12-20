@@ -40,7 +40,7 @@ BedLink 是基于 **LeviLamina Client** 的 Minecraft Bedrock 多人联机大厅
    - `BedLink.dll`
    - `manifest.json`
    - `config.jsonc`
-   - `lang/`（包含 `zh_CN.json`、`en_US.json`）
+   - `lang/`（包含随模组发布的语言文件）
 3. **启动生成配置**：首次启动游戏加载 BedLink 时，模组会自动将默认模板复制到：
    ```text
    mods/BedLink/config/config.jsonc
@@ -185,7 +185,7 @@ BedLink 是基于 **LeviLamina Client** 的 Minecraft Bedrock 多人联机大厅
 | :--- | :--- | :--- | :--- |
 | `version` | `int` | `1` | 配置文件版本号，请勿随意修改 |
 | `logLevel` | `string` | `"Info"` | 日志级别：`Off`、`Fatal`、`Error`、`Warn`、`Info`、`Debug`、`Trace` |
-| `language` | `string` | `"zh_CN"` | 界面与日志语言，对应 `lang/` 目录下的文件名（支持 `zh_CN`、`en_US`） |
+| `language` | `string` | `"zh_CN"` | 界面和日志自动跟随游戏语言。游戏语言没有译文时，使用此处配置的语言。内置译文包括简体中文 `zh_CN`、繁体中文 `zh_TW`、英语 `en_US`、日语 `ja_JP`、韩语 `ko_KR` 和俄语 `ru_RU`。 |
 | `signalingUrl` | `string` | `""` | 中心信令服 WebSocket 地址（`ws://` 或 `wss://`），留空时不连接 |
 | `displayName` | `string` | `""` | 在大厅显示的玩家名（最多 256 个 UTF-8 字节）；留空自动使用游戏内玩家名 |
 | `autoConnect` | `bool` | `true` | 游戏启动后是否自动连接已配置的大厅地址 |

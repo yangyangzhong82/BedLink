@@ -1,4 +1,9 @@
 #include "I18n.h"
+#include "ll/api/memory/Hook.h"
+#include "ll/api/service/TargetedBedrock.h"
+#include "mc/client/game/MinecraftGame.h"
+#include "mc/locale/I18n.h"
+#include "mc/locale/Localization.h"
 #include "mod/Global.h"
 #include <filesystem>
 #include <fmt/std.h>
@@ -8,6 +13,40 @@
 
 namespace bedlink {
 
+namespace {
+std::atomic_bool gameLanguageKnown{false};
+
+LL_TYPE_INSTANCE_HOOK(
+    GameLanguageHook,
+    ll::memory::HookPriority::Normal,
+    MinecraftGame,
+    &MinecraftGame::$onLanguageChanged,
+    void,
+    std::string const& code,
+    bool languageSystemInitializing
+) {
+    origin(code, languageSystemInitializing);
+    gameLanguageKnown.store(false);
+    initializeGameLanguage();
+}
+} // namespace
+
+void enableGameLanguage() {
+    GameLanguageHook::hook();
+    if (ll::service::getClientInstance()) initializeGameLanguage();
+}
+
+void initializeGameLanguage() {
+    if (gameLanguageKnown.load()) return;
+    I18n::getInstance().useGameLanguage(::getI18n().getCurrentLanguage()->getFullLanguageCode());
+    gameLanguageKnown.store(true);
+}
+
+void disableGameLanguage() {
+    GameLanguageHook::unhook();
+    gameLanguageKnown.store(false);
+}
+
 I18n& I18n::getInstance() {
     static I18n instance;
     return instance;
@@ -15,7 +54,8 @@ I18n& I18n::getInstance() {
 
 bool I18n::load(const std::filesystem::path& langDir, const std::string& defaultLang) {
     mDefaultLang = defaultLang;
-    mCurrentLang = defaultLang;
+    mFallbackLang = &mDefaultLang;
+    mCurrentLang.store(mFallbackLang);
 
     namespace fs = std::filesystem;
     if (!fs::exists(langDir)) {
@@ -58,25 +98,32 @@ bool I18n::loadLanguageFile(const std::filesystem::path& path, const std::string
     }
 }
 
-void I18n::setLanguage(const std::string& lang) {
-    if (mTranslations.contains(lang)) {
-        mCurrentLang = lang;
-    } else {
+void I18n::setFallbackLanguage(const std::string& lang) {
+    auto it = mTranslations.find(lang);
+    if (it == mTranslations.end()) {
         logger.warn(get("i18n.lang_not_found", lang, mDefaultLang));
-        mCurrentLang = mDefaultLang;
     }
+    mFallbackLang = it == mTranslations.end() ? &mDefaultLang : &it->first;
+    mCurrentLang.store(mFallbackLang);
 }
 
-const std::string& I18n::getLanguage() const { return mCurrentLang; }
+void I18n::useGameLanguage(const std::string& lang) {
+    auto it = mTranslations.find(lang);
+    if (it == mTranslations.end() && lang == "en_GB") it = mTranslations.find("en_US");
+    mCurrentLang.store(it == mTranslations.end() ? mFallbackLang : &it->first);
+}
 
-std::string_view I18n::get(std::string_view key) const {
+const std::string& I18n::getLanguage() const { return *mCurrentLang.load(); }
 
-    if (auto langIt = mTranslations.find(mCurrentLang); langIt != mTranslations.end()) {
+std::string_view I18n::get(std::string_view key) const { return getForLanguage(key, getLanguage()); }
+
+std::string_view I18n::getForLanguage(std::string_view key, const std::string& lang) const {
+    if (auto langIt = mTranslations.find(lang); langIt != mTranslations.end()) {
         if (auto keyIt = langIt->second.find(key); keyIt != langIt->second.end()) {
             return keyIt->second;
         }
     }
-    if (mCurrentLang != mDefaultLang) {
+    if (lang != mDefaultLang) {
         if (auto langIt = mTranslations.find(mDefaultLang); langIt != mTranslations.end()) {
             if (auto keyIt = langIt->second.find(key); keyIt != langIt->second.end()) {
                 return keyIt->second;

@@ -918,6 +918,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     bool updated = origin(isInitFinished, allowGameUpdate);
     if (this->isPrimaryClient()) {
+        if (isInitFinished) initializeGameLanguage();
         ui::updateLobbyPage();
         tickLobby(*this);
     }
